@@ -1,0 +1,32 @@
+[package]
+name = "aim-anywhere"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Lightweight desktop overlay aim trainer for Windows (PoC)"
+default-run = "aim-anywhere"
+
+[lib]
+name = "aim_anywhere"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aim-anywhere"
+path = "src/main.rs"
+
+[[bin]]
+name = "poc-verify"
+path = "src/bin/poc_verify.rs"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

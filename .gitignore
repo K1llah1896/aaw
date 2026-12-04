@@ -1,0 +1,46 @@
+# Rust build output
+/target
+**/*.rs.bk
+*.pdb
+*.exp
+*.lib
+*.ilk
+
+# Binaries and installers (release artefacts are published, not committed)
+*.exe
+*.dll
+*.msi
+*.zip
+
+# PoC evidence written by the binaries when they are run from the repo
+/*.log
+/docs/poc/*.local.md
+
+# Local agent tooling configuration (skills, prompts, per-machine settings)
+/.pi/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+*~
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*.iml
+
+# Local overrides and secrets (never commit machine-specific paths)
+.env
+.env.*
+*.local.toml
+/.cargo/config.toml
+
+# Coverage and profiling output
+*.profraw
+*.profdata
+/lcov.info
+/tarpaulin-report.*
+/coverage/
