@@ -5,7 +5,12 @@
 
 pub mod geometry;
 pub mod hotkeys;
-pub mod state;
+pub mod mode;
+pub mod paths;
+pub mod placement;
+pub mod session;
+pub mod settings;
+pub mod store;
 
 #[cfg(windows)]
 pub mod win;

@@ -1,0 +1,254 @@
+//! Local session store backed by SQLite.
+//!
+//! Sessions never leave this machine. The store is best-effort: opening or
+//! writing can fail, and the caller is expected to log the failure and keep
+//! training rather than stop.
+
+use std::path::Path;
+
+use rusqlite::{params, Connection};
+
+use crate::session::SessionResult;
+
+/// Version of the table layout this build writes.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// What recording a finished session did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// The row was written; carries its row id.
+    Inserted(i64),
+    /// The session had no hits and no misses, so nothing was written.
+    Skipped,
+}
+
+/// A finished session plus the wall-clock time it started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionRecord {
+    pub result: SessionResult,
+    /// Unix milliseconds when the session started.
+    pub started_at_ms: u64,
+}
+
+/// An open session database.
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    /// Open (creating if needed) the database at `path`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "storage_unavailable path={} error={error}",
+                    parent.display()
+                )
+            })?;
+        }
+        let connection = Connection::open(path).map_err(|error| {
+            format!("database_unavailable path={} error={error}", path.display())
+        })?;
+        Self::prepare(connection)
+    }
+
+    /// Open an empty database in memory, for tests and probes.
+    pub fn in_memory() -> Result<Self, String> {
+        let connection = Connection::open_in_memory()
+            .map_err(|error| format!("database_unavailable {error}"))?;
+        Self::prepare(connection)
+    }
+
+    fn prepare(connection: Connection) -> Result<Self, String> {
+        if let Err(error) = connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 schema_version INTEGER NOT NULL,
+                 mode TEXT NOT NULL,
+                 started_at_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 hits INTEGER NOT NULL,
+                 misses INTEGER NOT NULL,
+                 accuracy REAL,
+                 mean_reaction_ms INTEGER
+             );",
+        ) {
+            return Err(format!("database_unavailable error={error}"));
+        }
+        if let Err(error) = connection.pragma_update(None, "user_version", SCHEMA_VERSION) {
+            return Err(format!("database_unavailable error={error}"));
+        }
+        Ok(Self { connection })
+    }
+
+    /// Write one finished session. Empty sessions are skipped by design.
+    pub fn record(&self, record: &SessionRecord) -> Result<Stored, String> {
+        if record.result.is_empty() {
+            return Ok(Stored::Skipped);
+        }
+        let result = record.result;
+        self.connection
+            .execute(
+                "INSERT INTO sessions (
+                     schema_version, mode, started_at_ms, duration_ms,
+                     hits, misses, accuracy, mean_reaction_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    SCHEMA_VERSION,
+                    result.mode,
+                    record.started_at_ms as i64,
+                    result.duration_ms as i64,
+                    result.hits as i64,
+                    result.misses as i64,
+                    result.accuracy.map(f64::from),
+                    result.mean_reaction_ms.map(|ms| ms as i64),
+                ],
+            )
+            .map(|_| Stored::Inserted(self.connection.last_insert_rowid()))
+            .map_err(|error| format!("session_store_failed error={error}"))
+    }
+
+    /// Read every stored session, oldest first.
+    pub fn read_all(&self) -> Result<Vec<StoredSession>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT schema_version, mode, started_at_ms, duration_ms,
+                        hits, misses, accuracy, mean_reaction_ms
+                 FROM sessions ORDER BY id",
+            )
+            .map_err(|error| format!("session_read_failed error={error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(StoredSession {
+                    schema_version: row.get(0)?,
+                    mode: row.get(1)?,
+                    started_at_ms: row.get::<_, i64>(2)? as u64,
+                    duration_ms: row.get::<_, i64>(3)? as u64,
+                    hits: row.get::<_, i64>(4)? as u64,
+                    misses: row.get::<_, i64>(5)? as u64,
+                    accuracy: row.get(6)?,
+                    mean_reaction_ms: row.get::<_, Option<i64>>(7)?.map(|ms| ms as u64),
+                })
+            })
+            .map_err(|error| format!("session_read_failed error={error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("session_read_failed error={error}"))
+    }
+}
+
+/// One row read back from the store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredSession {
+    pub schema_version: i64,
+    pub mode: String,
+    pub started_at_ms: u64,
+    pub duration_ms: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub accuracy: Option<f64>,
+    pub mean_reaction_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(hits: u64, misses: u64) -> SessionResult {
+        SessionResult {
+            mode: "classic",
+            hits,
+            misses,
+            accuracy: if hits + misses == 0 {
+                None
+            } else {
+                Some(hits as f32 / (hits + misses) as f32)
+            },
+            mean_reaction_ms: if hits == 0 { None } else { Some(412) },
+            duration_ms: 12_500,
+        }
+    }
+
+    fn record(hits: u64, misses: u64) -> SessionRecord {
+        SessionRecord {
+            result: result(hits, misses),
+            started_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_written_session_reads_back_with_every_column() {
+        let store = Store::in_memory().expect("in-memory store opens");
+        let stored = store.record(&record(7, 3)).expect("write succeeds");
+        assert!(matches!(stored, Stored::Inserted(1)));
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.schema_version, SCHEMA_VERSION);
+        assert_eq!(row.mode, "classic");
+        assert_eq!(row.started_at_ms, 1_700_000_000_000);
+        assert_eq!(row.duration_ms, 12_500);
+        assert_eq!((row.hits, row.misses), (7, 3));
+        // f32 in, f64 out: compare within one f32 step.
+        let accuracy = row.accuracy.expect("stored accuracy is present");
+        assert!((accuracy - 0.7).abs() < 1e-6, "got {accuracy}");
+        assert_eq!(row.mean_reaction_ms, Some(412));
+    }
+
+    #[test]
+    fn an_empty_session_is_not_stored() {
+        let store = Store::in_memory().expect("in-memory store opens");
+        assert_eq!(
+            store.record(&record(0, 0)).expect("write succeeds"),
+            Stored::Skipped
+        );
+        assert!(store.read_all().expect("read succeeds").is_empty());
+    }
+
+    #[test]
+    fn a_session_without_hits_still_stores_its_misses() {
+        let store = Store::in_memory().expect("in-memory store opens");
+        store.record(&record(0, 5)).expect("write succeeds");
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].hits, rows[0].misses), (0, 5));
+        assert_eq!(rows[0].accuracy, Some(0.0));
+        assert_eq!(rows[0].mean_reaction_ms, None);
+    }
+
+    #[test]
+    fn a_file_backed_store_writes_and_reads_on_disk() {
+        let dir = std::env::temp_dir().join(format!("aim-anywhere-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("sessions.db");
+        let store = Store::open(&path).expect("store opens");
+        store.record(&record(1, 0)).expect("write succeeds");
+        drop(store);
+        let reopened = Store::open(&path).expect("store reopens");
+        assert_eq!(reopened.read_all().expect("read succeeds").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unusable_path_reports_a_diagnosable_failure_and_the_session_survives() {
+        let dir =
+            std::env::temp_dir().join(format!("aim-anywhere-store-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // A regular file where the parent directory should be.
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker");
+
+        let error = Store::open(&blocker.join("sessions.db"))
+            .err()
+            .expect("open fails");
+        assert!(error.starts_with("storage_unavailable "), "got {error}");
+
+        // The session itself is unaffected: a finished session is still a
+        // finished session even when it cannot be written.
+        let finished = result(4, 1);
+        assert!(!finished.is_empty());
+        assert_eq!(finished.hits, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

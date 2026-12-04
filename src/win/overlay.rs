@@ -1,41 +1,52 @@
-//! Transparent, click-through, never-activating overlay for the PoC.
+//! Overlay window: capture-state routing, blurred backdrop, HUD, and the
+//! Classic training session it drives.
 //!
 //! Window behaviour (see `docs/poc/visibility-focus-checklist.md`):
 //! - `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
 //! - `WS_POPUP` covering the primary monitor work area
-//! - per-pixel alpha via `UpdateLayeredWindow`, so unpainted pixels are fully
-//!   transparent and do not intercept clicks
-//! - `WM_NCHITTEST` answers `HTTRANSPARENT` outside interactive targets, and
-//!   `WM_LBUTTONDOWN` on a target is recorded as a hit
+//! - per-pixel alpha via `UpdateLayeredWindow`
+//! - `WM_NCHITTEST` answers `HTCLIENT` while the overlay is capturing and
+//!   `HTTRANSPARENT` while paused or hidden, so a capturing overlay owns every
+//!   click inside the work area and releases them the moment it is paused
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    ReleaseDC, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
+    COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE, DT_TOP,
+    FF_DONTCARE, FW_BOLD, HALFTONE, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowRect, IsWindowVisible, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
+    GetWindowRect, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::geometry::{Circle, Rect, TargetLayout};
-use crate::state::OverlayState;
+use crate::geometry::{Circle, Rect};
+use crate::mode::Mode;
+use crate::paths;
+use crate::session::{Attempt, Phase, Session};
+use crate::settings;
+use crate::store::{SessionRecord, Store, Stored};
 use crate::win::{sys, EventLog};
 
 const WINDOW_CLASS: PCWSTR = w!("AimAnywhereOverlayPoc");
@@ -52,18 +63,65 @@ const AC_SRC_ALPHA: u8 = 0x01;
 const COLOR_IDLE: (u8, u8, u8) = (231, 76, 60);
 const COLOR_RING: (u8, u8, u8) = (255, 226, 216);
 const COLOR_CENTER: (u8, u8, u8) = (255, 255, 255);
+const COLOR_HUD: (u8, u8, u8) = (236, 240, 244);
+const COLOR_HUD_PAUSED: (u8, u8, u8) = (255, 196, 92);
 const RING_WIDTH: f32 = 4.0;
+
+/// Backdrop strength while capturing.
+const BACKDROP_ALPHA: f32 = 0.85;
+/// How much the backdrop darkens the desktop behind it.
+const BACKDROP_DIM: f32 = 0.55;
+/// The backdrop is captured at this divisor and upsampled, which is both
+/// cheaper than blurring a full-resolution frame and visually identical once
+/// blurred.
+const BACKDROP_SCALE: i32 = 4;
+const BACKDROP_BLUR_RADIUS: i32 = 10;
+const BACKDROP_BLUR_PASSES: usize = 3;
+
+/// HUD panel in surface coordinates, relative to the work area.
+const HUD_X: i32 = 24;
+const HUD_Y: i32 = 24;
+const HUD_WIDTH: i32 = 248;
+const HUD_HEIGHT: i32 = 132;
+const HUD_FONT_HEIGHT: i32 = 22;
+const HUD_LINE: i32 = 32;
+
+const EVENT_MIN_FOREGROUND: u32 = 0x0003;
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Process-wide state reachable from the window procedure.
 struct App {
     hwnd: HWND,
-    layout: TargetLayout,
-    state: OverlayState,
+    work_area: Rect,
+    session: Session,
     surface: Surface,
+    text_surface: Surface,
+    hud_font: HFONT,
+    backdrop: Option<Vec<u32>>,
+    blur_enabled: bool,
     log: EventLog,
-    hits: u64,
+    store: Option<Store>,
+    started_at_ms: u64,
+    epoch: Instant,
+}
+
+impl App {
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn visible(&self) -> bool {
+        self.session.phase() != Phase::Idle
+    }
+
+    fn capturing(&self) -> bool {
+        self.session.phase() == Phase::Capturing
+    }
+
+    fn paused(&self) -> bool {
+        self.session.phase() == Phase::Paused
+    }
 }
 
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
@@ -84,36 +142,40 @@ pub fn run() -> AnyResult<()> {
     // unwritable log path.
     log.verify_written()?;
 
+    let settings = load_settings(&mut log);
+    let store = open_store(&mut log);
+
     let instance = unsafe { GetModuleHandleW(None)? };
     let instance = HINSTANCE(instance.0);
 
     register_window_class(instance)?;
 
     let work_area = sys::work_area()?;
-    let layout = TargetLayout::for_work_area(work_area);
     log.event(&format!(
         "work_area left={} top={} right={} bottom={}",
         work_area.left, work_area.top, work_area.right, work_area.bottom
     ));
-    for (index, target) in layout.targets.iter().enumerate() {
-        log.event(&format!(
-            "layout target={index} x={} y={} r={}",
-            target.x, target.y, target.radius
-        ));
-    }
 
     let hwnd = create_overlay_window(instance, work_area)?;
     log.event(&format!("hwnd={}", hwnd.0 as usize));
 
     let surface = Surface::new(work_area.width(), work_area.height())?;
+    let text_surface = Surface::new(work_area.width(), work_area.height())?;
+    let hud_font = create_font(HUD_FONT_HEIGHT)?;
 
     APP.set(Mutex::new(App {
         hwnd,
-        layout: layout.clone(),
-        state: OverlayState::hidden(),
+        work_area,
+        session: Session::new(Mode::classic(), work_area, seed()),
         surface,
+        text_surface,
+        hud_font,
+        backdrop: None,
+        blur_enabled: settings.overlay.blur,
         log,
-        hits: 0,
+        store,
+        started_at_ms: 0,
+        epoch: Instant::now(),
     }))
     .map_err(|_| "overlay state was already initialised")?;
 
@@ -126,11 +188,79 @@ pub fn run() -> AnyResult<()> {
     }
 
     register_hotkeys(hwnd)?;
+    watch_foreground();
 
     run_message_loop()?;
 
     finalize();
     Ok(())
+}
+
+fn load_settings(log: &mut EventLog) -> settings::Settings {
+    let Some(path) = paths::config_path() else {
+        log.event("settings_unavailable reason=no_data_dir");
+        return settings::Settings::default();
+    };
+    let loaded = settings::load(&path);
+    if let Some(problem) = &loaded.problem {
+        log.event(problem);
+    }
+    log.event(&format!(
+        "settings blur={} path={}",
+        loaded.settings.overlay.blur as u8,
+        path.display()
+    ));
+    loaded.settings
+}
+
+fn open_store(log: &mut EventLog) -> Option<Store> {
+    let Some(path) = paths::database_path() else {
+        log.event("storage_unavailable reason=no_data_dir");
+        return None;
+    };
+    match Store::open(&path) {
+        Ok(store) => {
+            log.event(&format!("store_opened path={}", path.display()));
+            Some(store)
+        }
+        Err(error) => {
+            // Training continues; only persistence is lost.
+            log.event(&error);
+            None
+        }
+    }
+}
+
+fn seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x5eed)
+}
+
+fn create_font(height: i32) -> AnyResult<HFONT> {
+    let font = unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            FW_BOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
+            w!("Segoe UI"),
+        )
+    };
+    if font.is_invalid() {
+        return Err("CreateFontW failed".into());
+    }
+    Ok(font)
 }
 
 /// Log a fatal error outside the normal event log (best effort).
@@ -142,7 +272,7 @@ pub fn report_fatal(error: &dyn std::error::Error) {
     }
 }
 
-fn install_panic_hook(log_path: std::path::PathBuf) {
+fn install_panic_hook(log_path: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         let message = format!("panic: {info}");
         eprintln!("{message}");
@@ -178,7 +308,7 @@ fn create_overlay_window(instance: HINSTANCE, work_area: Rect) -> AnyResult<HWND
         CreateWindowExW(
             ex_style,
             WINDOW_CLASS,
-            w!("aim-anywhere overlay PoC"),
+            w!("aim-anywhere overlay"),
             WS_POPUP,
             work_area.left,
             work_area.top,
@@ -244,6 +374,56 @@ fn register_hotkeys(hwnd: HWND) -> AnyResult<()> {
     Ok(())
 }
 
+/// Pause a running session as soon as another application takes the
+/// foreground, so an Alt-Tab never leaves the overlay eating clicks.
+fn watch_foreground() {
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_MIN_FOREGROUND,
+            EVENT_MIN_FOREGROUND,
+            None,
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    let installed = !hook.is_invalid();
+    if let Some(app) = APP.get() {
+        if let Ok(mut app) = app.lock() {
+            app.log.event(if installed {
+                "foreground_watch_installed"
+            } else {
+                "foreground_watch_failed"
+            });
+        }
+    }
+}
+
+unsafe extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let Some(app) = APP.get() else { return };
+    // Outside the window procedure: the hook is delivered through this thread's
+    // message queue, so no lock is held when it runs.
+    let Ok(mut app) = app.lock() else { return };
+    if !app.capturing() {
+        return;
+    }
+    let now = app.now_ms();
+    app.session.pause(now);
+    app.log.event("pause reason=foreground");
+    app.log_state();
+    drop(app);
+    sync_window();
+}
+
 fn run_message_loop() -> AnyResult<()> {
     let mut message = MSG::default();
     loop {
@@ -264,11 +444,13 @@ fn run_message_loop() -> AnyResult<()> {
 fn finalize() {
     if let Some(app) = APP.get() {
         if let Ok(mut app) = app.lock() {
-            let visible = app.state.is_visible() as u8;
-            let paused = app.state.is_paused() as u8;
-            let hits = app.hits;
+            let now = app.now_ms();
+            let ended = app.end_session(now);
+            let visible = app.visible() as u8;
+            let paused = app.paused() as u8;
+            let (hits, misses) = (app.session.hits(), app.session.misses());
             app.log.event(&format!(
-                "process_exit visible={visible} paused={paused} hits={hits}"
+                "process_exit visible={visible} paused={paused} hits={hits} misses={misses} session_ended={ended}"
             ));
         }
     }
@@ -324,10 +506,10 @@ unsafe extern "system" fn wnd_proc(
 
     match message {
         WM_NCHITTEST => {
-            let (x, y) = screen_point_from_lparam(lparam);
-            // Only interactive pixels are hit-tested as ours; everything else
-            // is transparent so the click reaches the application underneath.
-            if app.state.accepts_input() && app.layout.hit_test(x, y).is_some() {
+            // While capturing the overlay owns every click in the work area,
+            // which is what makes a miss observable at all. Paused and hidden
+            // states release the mouse to the application below.
+            if app.capturing() {
                 LRESULT(HIT_CLIENT)
             } else {
                 LRESULT(HIT_TRANSPARENT)
@@ -335,21 +517,31 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (client_x, client_y) = client_point_from_lparam(lparam);
-            let screen_x = client_x + app.layout.work_area.left;
-            let screen_y = client_y + app.layout.work_area.top;
-            if let Some(index) = app.state.hit_test(&app.layout, screen_x, screen_y) {
-                app.hits += 1;
-                let hits = app.hits;
-                app.log.event(&format!(
-                    "hit target={index} x={screen_x} y={screen_y} hits={hits}"
-                ));
-            } else {
-                let visible = app.state.is_visible() as u8;
-                let paused = app.state.is_paused() as u8;
-                app.log.event(&format!(
-                    "click_ignored x={screen_x} y={screen_y} visible={visible} paused={paused}"
-                ));
+            let screen_x = client_x + app.work_area.left;
+            let screen_y = client_y + app.work_area.top;
+            let now = app.now_ms();
+            let attempt = app.session.click(now, screen_x, screen_y);
+            let (hits, misses) = (app.session.hits(), app.session.misses());
+            match attempt {
+                Attempt::Hit => {
+                    app.log.event(&format!(
+                        "hit x={screen_x} y={screen_y} hits={hits} misses={misses}"
+                    ));
+                    app.log_target();
+                }
+                Attempt::Miss => {
+                    app.log.event(&format!(
+                        "miss x={screen_x} y={screen_y} hits={hits} misses={misses}"
+                    ));
+                }
+                Attempt::Unaccounted => {
+                    app.log.event(&format!(
+                        "click_ignored x={screen_x} y={screen_y} reason=not_capturing"
+                    ));
+                }
             }
+            drop(app);
+            sync_window();
             LRESULT(0)
         }
         _ => fallback(),
@@ -361,25 +553,32 @@ fn handle_hotkey(hotkey: i32) {
     let Some(app) = APP.get() else { return };
     if let Ok(mut app) = app.lock() {
         app.log.event(&format!("hotkey_received id={hotkey}"));
+        let now = app.now_ms();
         match hotkey {
             HOTKEY_SHOW_HIDE => {
-                app.state.toggle_visible();
-                let shown = app.state.is_visible() as u8;
-                let paused = app.state.is_paused() as u8;
-                app.log
-                    .event(&format!("state visible={shown} paused={paused}"));
+                if app.visible() {
+                    app.end_session(now);
+                } else {
+                    app.start_session(now);
+                    app.paint_then_capture_backdrop();
+                }
+                app.log_state();
             }
             HOTKEY_PAUSE => {
-                if !app.state.is_visible() {
+                if !app.visible() {
                     // Pausing while hidden is meaningless; record it so the
                     // probe can tell the user pressed the key.
                     app.log.event("pause_ignored reason=hidden");
+                } else if app.paused() {
+                    app.session.resume(now);
+                    app.log.event("resume");
+                    app.log_target();
+                    app.log_state();
+                    app.paint_then_capture_backdrop();
                 } else {
-                    app.state.toggle_paused();
-                    let shown = app.state.is_visible() as u8;
-                    let paused = app.state.is_paused() as u8;
-                    app.log
-                        .event(&format!("state visible={shown} paused={paused}"));
+                    app.session.pause(now);
+                    app.log.event("pause reason=shortcut");
+                    app.log_state();
                 }
             }
             other => {
@@ -390,60 +589,266 @@ fn handle_hotkey(hotkey: i32) {
     sync_window();
 }
 
-/// Bring the layered surface up to date with the overlay state, then show or
-/// hide the window. The surface must be re-rendered on every state change:
-/// a layered window only shows what was last passed to `UpdateLayeredWindow`.
-fn sync_window() {
-    let Some(app) = APP.get() else { return };
-    let Ok(mut app) = app.lock() else { return };
-    let visible = app.state.is_visible();
-    if visible {
-        if let Err(error) = app.render() {
-            app.log.event(&format!("render_error {error}"));
+impl App {
+    fn start_session(&mut self, now_ms: u64) {
+        let ended = self.session.show(now_ms);
+        if let Some(result) = ended {
+            self.record(&result);
+        }
+        self.started_at_ms = unix_ms();
+        self.backdrop = None;
+        self.log.event(&format!(
+            "session_start started_at_ms={} blur={}",
+            self.started_at_ms, self.blur_enabled as u8
+        ));
+        self.log_target();
+    }
+
+    fn end_session(&mut self, now_ms: u64) -> bool {
+        let Some(result) = self.session.hide(now_ms) else {
+            return false;
+        };
+        self.record(&result);
+        self.backdrop = None;
+        true
+    }
+
+    fn record(&mut self, result: &crate::session::SessionResult) {
+        let record = SessionRecord {
+            result: *result,
+            started_at_ms: self.started_at_ms,
+        };
+        let accuracy = result
+            .accuracy
+            .map(|value| format!("{:.3}", value))
+            .unwrap_or_else(|| "none".to_string());
+        let stored = match self.store.as_ref() {
+            None => "unavailable".to_string(),
+            Some(store) => match store.record(&record) {
+                Ok(Stored::Inserted(id)) => format!("inserted row={id}"),
+                Ok(Stored::Skipped) => "skipped".to_string(),
+                Err(error) => {
+                    self.log.event(&error);
+                    "failed".to_string()
+                }
+            },
+        };
+        self.log.event(&format!(
+            "session_end mode={} hits={} misses={} accuracy={accuracy} duration_ms={} stored={stored}",
+            result.mode, result.hits, result.misses, result.duration_ms
+        ));
+    }
+
+    fn log_target(&mut self) {
+        if let Some(target) = self.session.target() {
+            self.log.event(&format!(
+                "target x={} y={} r={}",
+                target.x, target.y, target.radius
+            ));
         }
     }
-    if let Err(error) = app.apply_visibility(visible) {
-        app.log.event(&format!("visibility_error {error}"));
-    }
-    // Paint evidence: a layered window that was never given pixels stays
-    // invisible even when shown, so record what the surface actually holds.
-    let nonzero = {
-        let canvas = app.surface.canvas();
-        canvas.iter().filter(|pixel| **pixel != 0).count()
-    };
-    let (shown, rect) = unsafe {
-        (IsWindowVisible(app.hwnd).as_bool(), {
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(app.hwnd, &mut rect);
-            rect
-        })
-    };
-    let (surface_width, surface_height) = (app.surface.width, app.surface.height);
-    app.log.event(&format!(
-        "paint_state visible={} is_window_visible={shown} nonzero_pixels={nonzero} rect={},{},{},{} surface={surface_width}x{surface_height}",
-        visible as u8,
-        rect.left,
-        rect.top,
-        rect.right,
-        rect.bottom
-    ));
-}
 
-impl App {
+    fn log_state(&mut self) {
+        self.log.event(&format!(
+            "state visible={} paused={} hits={} misses={}",
+            self.visible() as u8,
+            self.paused() as u8,
+            self.session.hits(),
+            self.session.misses()
+        ));
+    }
+
+    /// Paint the first capturing frame, then take the backdrop snapshot. The
+    /// snapshot blocks this thread for around 0.1 s, so the target and the HUD
+    /// are presented first and the blur arrives in the following frame.
+    fn paint_then_capture_backdrop(&mut self) {
+        // Present the first frame without a backdrop: it must be on screen
+        // before the snapshot blocks this thread.
+        if let Err(error) = self.render() {
+            self.log.event(&format!("render_error {error}"));
+            return;
+        }
+        if let Err(error) = self.apply_visibility(true) {
+            self.log.event(&format!("visibility_error {error}"));
+            return;
+        }
+        self.log_paint_evidence();
+        self.backdrop = self.capture_backdrop();
+    }
+
+    /// Capture the desktop behind the overlay and blur it, once per capturing
+    /// entry. Paused and hidden frames copy nothing.
+    fn capture_backdrop(&mut self) -> Option<Vec<u32>> {
+        if !self.blur_enabled {
+            return None;
+        }
+        let started = Instant::now();
+        let width = self.surface.width;
+        let height = self.surface.height;
+        let small_width = (width / BACKDROP_SCALE).max(1);
+        let small_height = (height / BACKDROP_SCALE).max(1);
+        let mut small = match Surface::new(small_width, small_height) {
+            Ok(surface) => surface,
+            Err(error) => {
+                self.log
+                    .event(&format!("backdrop_failed stage=surface error={error}"));
+                return None;
+            }
+        };
+        match small.grab_screen(self.work_area, width, height) {
+            Ok(()) => {}
+            Err(error) => {
+                self.log
+                    .event(&format!("backdrop_failed stage=grab error={error}"));
+                return None;
+            }
+        }
+        let grabbed = started.elapsed();
+        blur(&mut small, BACKDROP_BLUR_RADIUS, BACKDROP_BLUR_PASSES);
+        let blurred = started.elapsed();
+        let canvas = match compose_backdrop(&mut small, width, height, BACKDROP_ALPHA, BACKDROP_DIM)
+        {
+            Some(canvas) => canvas,
+            None => {
+                self.log
+                    .event("backdrop_failed stage=compose error=could not scale the snapshot");
+                return None;
+            }
+        };
+        let composed = started.elapsed();
+        self.log.event(&format!(
+            "backdrop_captured scale={BACKDROP_SCALE} radius={BACKDROP_BLUR_RADIUS} passes={BACKDROP_BLUR_PASSES} grab_ms={} blur_ms={} compose_ms={} elapsed_ms={}",
+            grabbed.as_millis(),
+            (blurred - grabbed).as_millis(),
+            (composed - blurred).as_millis(),
+            composed.as_millis()
+        ));
+        Some(canvas)
+    }
+
     fn render(&mut self) -> windows::core::Result<()> {
         let canvas = self.surface.canvas();
         for pixel in canvas.iter_mut() {
             *pixel = 0;
         }
-        if self.state.is_visible() {
-            // Paused draws the same layout dimmed, so the user still sees where
-            // the targets were while the overlay ignores input.
-            let dim = if self.state.is_paused() { 0.35 } else { 1.0 };
-            for target in &self.layout.targets {
-                draw_target(&mut self.surface, target, self.layout.work_area, dim);
+        if self.visible() {
+            if self.capturing() {
+                if let Some(backdrop) = &self.backdrop {
+                    self.surface.canvas().copy_from_slice(backdrop);
+                }
+            }
+            // Paused keeps the targets on screen but dims them, so the user
+            // still sees where they were while input is released.
+            let dim = if self.paused() { 0.35 } else { 1.0 };
+            if let Some(target) = self.session.target() {
+                draw_target(&mut self.surface, &target, self.work_area, dim);
+            }
+            self.paint_hud();
+        }
+        self.surface.present(self.hwnd, self.work_area)
+    }
+
+    fn paint_hud(&mut self) {
+        let (hits, accuracy, elapsed, paused) = {
+            let hud = self.session.hud(self.now_ms());
+            (hud.hits, hud.accuracy, hud.elapsed_ms, hud.paused)
+        };
+        // A dark panel keeps the readout legible over any backdrop.
+        for y in HUD_Y..(HUD_Y + HUD_HEIGHT) {
+            for x in HUD_X..(HUD_X + HUD_WIDTH) {
+                let index = (y as usize) * (self.surface.width as usize) + (x as usize);
+                if index < self.surface.canvas_len() {
+                    blend_over(&mut self.surface.canvas()[index], 0.45, 12, 14, 18);
+                }
             }
         }
-        self.surface.present(self.hwnd, self.layout.work_area)
+        let accuracy = match accuracy {
+            Some(value) => format!("{:.0}%", value * 100.0),
+            None => "-".to_string(),
+        };
+        let elapsed = format!("{}:{:02}", elapsed / 60_000, (elapsed / 1_000) % 60);
+        let lines = [
+            format!("HITS {hits}"),
+            format!("ACC {accuracy}"),
+            format!("TIME {elapsed}"),
+        ];
+        for (line, text) in lines.iter().enumerate() {
+            let y = HUD_Y + 8 + HUD_LINE * line as i32;
+            self.draw_text(text, HUD_X + 14, y, COLOR_HUD, 1.0);
+        }
+        if paused {
+            self.draw_text(
+                "PAUSED",
+                HUD_X + 14,
+                HUD_Y + 8 + HUD_LINE * 3,
+                COLOR_HUD_PAUSED,
+                1.0,
+            );
+        }
+    }
+
+    /// Draw one line of text by rendering it white-on-black into the scratch
+    /// surface and using its luminance as per-pixel alpha. GDI writes no alpha
+    /// into a DIB, so the readout would be invisible in a layered window
+    /// without this step.
+    fn draw_text(&mut self, text: &str, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
+        let width = 220;
+        let height = HUD_FONT_HEIGHT + 8;
+        if x < 0
+            || y < 0
+            || x + width > self.text_surface.width
+            || y + height > self.text_surface.height
+        {
+            return;
+        }
+        {
+            let stride = self.text_surface.width as usize;
+            let canvas = self.text_surface.canvas();
+            for row in y..(y + height) {
+                let start = (row as usize) * stride + x as usize;
+                for pixel in &mut canvas[start..start + width as usize] {
+                    *pixel = 0;
+                }
+            }
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = wide;
+        let mut rect = RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
+        unsafe {
+            let previous = SelectObject(self.text_surface.dc, self.hud_font.into());
+            SetBkMode(self.text_surface.dc, TRANSPARENT);
+            SetTextColor(self.text_surface.dc, COLORREF(0x00ff_ffff));
+            DrawTextW(
+                self.text_surface.dc,
+                &mut wide,
+                &mut rect,
+                DT_LEFT | DT_TOP | DT_SINGLELINE,
+            );
+            SelectObject(self.text_surface.dc, previous);
+        }
+        let width_px = self.text_surface.width as usize;
+        let surface_stride = self.surface.width as usize;
+        let scratch = self.text_surface.canvas();
+        let canvas = self.surface.canvas();
+        for row in y..(y + height) {
+            for column in x..(x + width) {
+                let index = (row as usize) * width_px + column as usize;
+                let pixel = scratch[index];
+                let red = ((pixel >> 16) & 0xff) as f32;
+                let green = ((pixel >> 8) & 0xff) as f32;
+                let blue = (pixel & 0xff) as f32;
+                let coverage = (red.max(green).max(blue) / 255.0) * alpha;
+                if coverage > 0.0 {
+                    let target = (row as usize) * surface_stride + column as usize;
+                    blend_over(&mut canvas[target], coverage, color.0, color.1, color.2);
+                }
+            }
+        }
     }
 
     fn apply_visibility(&mut self, visible: bool) -> windows::core::Result<()> {
@@ -464,6 +869,115 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Bring the layered surface up to date with the overlay state, then show or
+/// hide the window. The surface must be re-rendered on every state change:
+/// a layered window only shows what was last passed to `UpdateLayeredWindow`.
+fn sync_window() {
+    let Some(app) = APP.get() else { return };
+    let Ok(mut app) = app.lock() else { return };
+    let visible = app.visible();
+    // Always re-render: a hidden frame must be cleared, otherwise the stale
+    // picture reappears for one frame the next time the window is shown.
+    if let Err(error) = app.render() {
+        app.log.event(&format!("render_error {error}"));
+    }
+    if let Err(error) = app.apply_visibility(visible) {
+        app.log.event(&format!("visibility_error {error}"));
+    }
+    app.log_paint_evidence();
+}
+
+impl App {
+    /// Record what the surface actually holds. A layered window that was never
+    /// given pixels stays invisible even when shown, so this is the only proof
+    /// that a frame reached the screen.
+    fn log_paint_evidence(&mut self) {
+        let (target_pixels, backdrop_pixels, hud_pixels, nonzero) = self.pixel_census();
+        // A hash of the counter lines lets the probe prove the readout changed,
+        // which pixel counts alone cannot show.
+        let hud_hash = self.hud_hash();
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+        }
+        let (surface_width, surface_height) = (self.surface.width, self.surface.height);
+        let (visible, capturing, paused) = (
+            self.visible() as u8,
+            self.capturing() as u8,
+            self.paused() as u8,
+        );
+        self.log.event(&format!(
+            "paint_state visible={visible} capturing={capturing} paused={paused} nonzero_pixels={nonzero} target_pixels={target_pixels} backdrop_pixels={backdrop_pixels} hud_pixels={hud_pixels} hud_hash={hud_hash:016x} rect={},{},{},{} surface={surface_width}x{surface_height}",
+            rect.left, rect.top, rect.right, rect.bottom
+        ));
+    }
+
+    /// FNV-1a over the hit and accuracy lines of the HUD, used as paint
+    /// evidence by the probe. The elapsed-time line is excluded on purpose: it
+    /// changes every frame, so including it would hide a stale counter.
+    fn hud_hash(&mut self) -> u64 {
+        let width = self.surface.width as usize;
+        let canvas = self.surface.canvas();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let top = HUD_Y + 8;
+        let bottom = top + HUD_LINE * 2;
+        for y in top..bottom {
+            for x in HUD_X..(HUD_X + HUD_WIDTH) {
+                let pixel = canvas[(y as usize) * width + (x as usize)];
+                for byte in pixel.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+
+    /// Count painted pixels by region so the probe can tell the target, the
+    /// backdrop, and the HUD apart.
+    fn pixel_census(&mut self) -> (usize, usize, usize, usize) {
+        let width = self.surface.width as usize;
+        let target = self.session.target();
+        let canvas = self.surface.canvas();
+        let mut target_pixels = 0;
+        let mut backdrop_pixels = 0;
+        let mut hud_pixels = 0;
+        let mut nonzero = 0;
+        for (index, pixel) in canvas.iter().enumerate() {
+            if *pixel == 0 {
+                continue;
+            }
+            nonzero += 1;
+            let x = (index % width) as i32;
+            let y = (index / width) as i32;
+            let in_hud =
+                (HUD_X..HUD_X + HUD_WIDTH).contains(&x) && (HUD_Y..HUD_Y + HUD_HEIGHT).contains(&y);
+            if in_hud {
+                hud_pixels += 1;
+            } else if let Some(target) = target {
+                let dx = x - (target.x - self.work_area.left);
+                let dy = y - (target.y - self.work_area.top);
+                let radius = target.radius + 2;
+                if dx * dx + dy * dy <= radius * radius {
+                    target_pixels += 1;
+                } else {
+                    backdrop_pixels += 1;
+                }
+            } else {
+                backdrop_pixels += 1;
+            }
+        }
+        (target_pixels, backdrop_pixels, hud_pixels, nonzero)
     }
 }
 
@@ -535,6 +1049,87 @@ impl Surface {
         unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
     }
 
+    fn canvas_len(&self) -> usize {
+        (self.width as usize) * (self.height as usize)
+    }
+
+    /// Copy the work area of the screen into this (smaller) surface.
+    fn grab_screen(
+        &mut self,
+        work_area: Rect,
+        source_width: i32,
+        source_height: i32,
+    ) -> AnyResult<()> {
+        let screen = unsafe { GetDC(None) };
+        if screen.is_invalid() {
+            return Err("GetDC failed".into());
+        }
+        let ok = unsafe {
+            let _ = SetStretchBltMode(self.dc, COLORONCOLOR);
+            StretchBlt(
+                self.dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                Some(screen),
+                work_area.left,
+                work_area.top,
+                source_width,
+                source_height,
+                SRCCOPY,
+            )
+        };
+        unsafe { ReleaseDC(None, screen) };
+        if !ok.as_bool() {
+            return Err("StretchBlt failed".into());
+        }
+        Ok(())
+    }
+
+    /// Scale this surface into `destination` with the GDI blitter.
+    fn stretch_from(&mut self, source: &mut Surface) -> AnyResult<()> {
+        let ok = unsafe {
+            let _ = SetStretchBltMode(self.dc, HALFTONE);
+            StretchBlt(
+                self.dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                Some(source.dc),
+                0,
+                0,
+                source.width,
+                source.height,
+                SRCCOPY,
+            )
+        };
+        if !ok.as_bool() {
+            return Err("StretchBlt scaling failed".into());
+        }
+        Ok(())
+    }
+
+    /// Free the GDI objects early, for a surface that is discarded before the
+    /// end of the scope.
+    fn release(&mut self) {
+        unsafe {
+            if !self.previous.is_invalid() {
+                SelectObject(self.dc, self.previous);
+                self.previous = HGDIOBJ::default();
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap);
+                self.bitmap = HGDIOBJ::default();
+            }
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
+                self.dc = HDC::default();
+            }
+        }
+    }
+
     fn present(&self, hwnd: HWND, work_area: Rect) -> windows::core::Result<()> {
         let destination = POINT {
             x: work_area.left,
@@ -569,14 +1164,112 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        unsafe {
-            if !self.previous.is_invalid() {
-                SelectObject(self.dc, self.previous);
+        self.release();
+    }
+}
+
+/// Three-pass box blur, a cheap gaussian approximation. Each pass uses prefix
+/// sums, so the cost is linear in pixels regardless of the radius. Alpha bytes
+/// are ignored: the backdrop's opacity is applied when it is composited.
+fn blur(surface: &mut Surface, radius: i32, passes: usize) {
+    let width = surface.width as usize;
+    let height = surface.height as usize;
+    if radius <= 0 || width == 0 || height == 0 {
+        return;
+    }
+    let radius = (radius as usize)
+        .min((width.min(height)).saturating_sub(1) / 2)
+        .max(1);
+    let mut scratch = vec![0u32; width * height];
+    let mut prefix = vec![0u64; (width.max(height) + 2) * 3];
+
+    for _ in 0..passes {
+        {
+            let canvas = surface.canvas();
+            for row in 0..height {
+                let base = row * width;
+                for column in 0..width {
+                    let pixel = canvas[base + column];
+                    let index = (column + 1) * 3;
+                    prefix[index] += ((pixel >> 16) & 0xff) as u64;
+                    prefix[index + 1] += ((pixel >> 8) & 0xff) as u64;
+                    prefix[index + 2] += (pixel & 0xff) as u64;
+                }
+                for column in 0..width {
+                    let from = column.saturating_sub(radius);
+                    let to = (column + radius).min(width - 1);
+                    scratch[base + column] = average(&prefix, from, to);
+                }
+                prefix.fill(0);
             }
-            let _ = DeleteObject(self.bitmap);
-            let _ = DeleteDC(self.dc);
+        }
+        {
+            let canvas = surface.canvas();
+            for column in 0..width {
+                for row in 0..height {
+                    let pixel = scratch[row * width + column];
+                    let index = (row + 1) * 3;
+                    prefix[index] += ((pixel >> 16) & 0xff) as u64;
+                    prefix[index + 1] += ((pixel >> 8) & 0xff) as u64;
+                    prefix[index + 2] += (pixel & 0xff) as u64;
+                }
+                for row in 0..height {
+                    let from = row.saturating_sub(radius);
+                    let to = (row + radius).min(height - 1);
+                    canvas[row * width + column] = average(&prefix, from, to);
+                }
+                prefix.fill(0);
+            }
         }
     }
+}
+
+/// Mean of `prefix[from..=to]` for the three colour channels.
+///
+/// `prefix` holds running sums with an extra leading zero triple, so the range
+/// sum is `prefix[to + 1] - prefix[from]`.
+fn average(prefix: &[u64], from: usize, to: usize) -> u32 {
+    let base = (from) * 3;
+    let end = (to + 1) * 3;
+    let count = (to - from + 1) as u64;
+    let red = (prefix[end] - prefix[base]) / count;
+    let green = (prefix[end + 1] - prefix[base + 1]) / count;
+    let blue = (prefix[end + 2] - prefix[base + 2]) / count;
+    ((red as u32) << 16) | ((green as u32) << 8) | (blue as u32)
+}
+
+/// Scale the blurred backdrop to full size, darken it, and premultiply it, so a
+/// capturing frame only has to copy the result. The scaling is done by the GDI
+/// blitter, which is far cheaper than interpolating millions of pixels in Rust.
+fn compose_backdrop(
+    small: &mut Surface,
+    width: i32,
+    height: i32,
+    alpha: f32,
+    dim: f32,
+) -> Option<Vec<u32>> {
+    let mut wide = Surface::new(width, height).ok()?;
+    if wide.stretch_from(small).is_err() {
+        wide.release();
+        return None;
+    }
+    let mut canvas = vec![0u32; (width as usize) * (height as usize)];
+    {
+        let source = wide.canvas();
+        for (target, pixel) in canvas.iter_mut().zip(source.iter()) {
+            let red = (((pixel >> 16) & 0xff) as f32 * dim).clamp(0.0, 255.0);
+            let green = (((pixel >> 8) & 0xff) as f32 * dim).clamp(0.0, 255.0);
+            let blue = ((pixel & 0xff) as f32 * dim).clamp(0.0, 255.0);
+            // Premultiplied BGRA: alpha stays uniform, colour is scaled by it.
+            let channel = |value: f32| (value * alpha).round() as u32;
+            *target = (channel(255.0) << 24)
+                | (channel(red) << 16)
+                | (channel(green) << 8)
+                | channel(blue);
+        }
+    }
+    wide.release();
+    Some(canvas)
 }
 
 /// Draw one target: soft-edged filled circle, a light ring and a centre dot.
@@ -654,10 +1347,6 @@ fn client_point_from_lparam(lparam: LPARAM) -> (i32, i32) {
     let x = (value & 0xffff) as u16 as i16 as i32;
     let y = ((value >> 16) & 0xffff) as u16 as i16 as i32;
     (x, y)
-}
-
-fn screen_point_from_lparam(lparam: LPARAM) -> (i32, i32) {
-    client_point_from_lparam(lparam)
 }
 
 #[allow(dead_code)]

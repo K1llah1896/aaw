@@ -42,7 +42,7 @@ Checks that passed, grouped by requirement:
 | --- | --- |
 | 1. Overlay visibility on ordinary windows | `overlay-window-created`, `overlay-starts-hidden`, `overlay-window-styles` (ex style `0x8080088` = layered, topmost, no-activate, tool window), `shortcut-shows-overlay`, `overlay-above-foreground-window`, `overlay-covers-work-area` (`(0,0,2560,1032)` matching the work area), `overlay-surface-painted` (11328 non-transparent pixels in the layered surface) |
 | 2. No activation or focus stealing | `base-window-is-foreground`, `foreground-retained-on-show`, `shortcut-owned-by-overlay` (the probe's own registration is refused with `0x80070581`, proving the overlay owns it) |
-| 3. Pointer interaction limited to interactive content | `overlay-hittest-target-is-client` (`WM_NCHITTEST(960,516)=1`), `overlay-hittest-gap-is-transparent` (`WM_NCHITTEST(960,676)=-1`), `overlay-windowfrompoint-target-is-overlay`, `overlay-windowfrompoint-gap-below-overlay`, `overlay-counts-target-click`, `overlay-falls-through-gap-click`, `logged-layout-matches-model` |
+| 3. Pointer interaction limited to interactive content — **superseded**, see "Classic training" below | `overlay-hittest-target-is-client` (`WM_NCHITTEST(960,516)=1`), `overlay-hittest-gap-is-transparent` (`WM_NCHITTEST(960,676)=-1`), `overlay-windowfrompoint-target-is-overlay`, `overlay-windowfrompoint-gap-below-overlay`, `overlay-counts-target-click`, `overlay-falls-through-gap-click`, `logged-layout-matches-model` |
 | 4. Global shortcut control | `overlay-registered-shortcuts`, `shortcut-shows-overlay`, `shortcut-hides-overlay` |
 | 5. Stops intercepting input when inactive | `pause-shortcut-toggles-pause`, `paused-overlay-stays-visible`, `paused-overlay-hittest-is-transparent`, `paused-overlay-ignores-clicks`, `resume-shortcut-restores-input`, `resumed-overlay-hittest-is-client`, `resumed-overlay-counts-target-click`, `hidden-overlay-hittest-is-transparent` |
 | Lifecycle cleanup | `overlay-exits-on-close`, `shortcuts-unregistered-on-exit`, `shortcut-released-on-exit`, `overlay-process-logged-exit` |
@@ -51,6 +51,14 @@ Checks that passed, grouped by requirement:
 `overlay-windowfrompoint-gap-below-overlay` (`WindowFromPoint(960,676)` resolved
 to the application window, not the overlay) is direct evidence that a click
 outside the targets is routed to the window below.
+
+That evidence describes the PoC contract and is now **superseded**: the Classic
+phase routes pointer input from the capture state instead, so a gap click while
+a session runs belongs to the overlay and is recorded as a miss. The same
+evidence still holds for the states where it matters most — paused and hidden —
+and the Classic run replaced the three gap checks with
+`overlay-hittest-gap-is-client`, `overlay-windowfrompoint-gap-is-overlay` and
+`session-counts-gap-click-as-miss`.
 
 The observed layout on this machine: targets at `(960,516)` and `(1600,516)`,
 radius 42, inside work area `(0,0,2560,1032)`.
@@ -109,7 +117,7 @@ Two limits of this run, stated plainly:
 | --- | --- | --- | --- |
 | 1 | Overlay shows above an ordinary desktop window | pass | automated checks above, on-screen pixel sampling over the live desktop, and the overlay scanning above both Chrome and Zed in z-order at the same time |
 | 2 | Overlay does not activate or steal foreground focus | pass | `foreground-retained-on-show`, unchanged foreground id across hide and show, and the below application's own child window still focused in both the browser and editor runs |
-| 3 | Pointer interaction limited to interactive content | pass | `WM_NCHITTEST` and `WindowFromPoint` routing; click bookkeeping; a human click on a target logged as `hit target=0` |
+| 3 | Pointer interaction limited to interactive content | pass, contract superseded by Classic | `WM_NCHITTEST` and `WindowFromPoint` routing; click bookkeeping; a human click on a target logged as `hit target=0`. The target-only routing is replaced by capture-state routing; see "Classic training" |
 | 4 | Global shortcut control | pass | `shortcut-shows-overlay`, `shortcut-hides-overlay` |
 | 5 | Stops intercepting input when inactive | pass | pause/hide routing checks, `overlay-exits-on-close`, `shortcut-released-on-exit` |
 
@@ -150,6 +158,116 @@ silently broken overlay rather than an error:
    were already registered by other software on this machine. The PoC now uses
    the `Ctrl+Alt+Shift` prefix and reports the exact shortcut that failed.
 
+## Classic training: capture-state contract replaces target-only pass-through
+
+Recorded 2026-12-04 on the same machine, with the `classic-training` change
+applied on top of the PoC.
+
+### What changed
+
+The overlay's pointer contract is now driven by the capture state alone:
+
+| Overlay state | `WM_NCHITTEST` | Pointer arrives at |
+| --- | --- | --- |
+| capturing (visible, session running) | `HTCLIENT` everywhere in the work area | overlay; the click is a hit or a miss |
+| paused (visible, session suspended) | `HTTRANSPARENT` | window below |
+| hidden | window is hidden | window below |
+
+Consequences worth stating plainly, because the earlier record says the
+opposite: **while a session runs, a click in a gap between targets is recorded
+as a miss and does not reach the application below.** That is what makes an
+accuracy figure possible at all. Pause (shortcut, or a foreground change) and
+hide both restore pass-through immediately.
+
+### Automated evidence
+
+```powershell
+poc-verify.exe --log C:\Users\<user>\AppData\Local\Temp\poc-classic.log
+```
+
+Result: `probe summary passed=49 failed=0`, exit code 0. The nine checks added
+or replaced for this phase:
+
+| Check | Observed value |
+| --- | --- |
+| `overlay-hittest-gap-is-client` | `WM_NCHITTEST(40,992)=1` |
+| `overlay-windowfrompoint-gap-is-overlay` | `WindowFromPoint(40,992)` resolved to the overlay window |
+| `session-counts-gap-click-as-miss` | the gap click logged as `miss x=40 y=992 hits=0 misses=1` |
+| `hud-updates-with-session` | HUD region hash changed after the first hit |
+| `overlay-backdrop-blurs-while-capturing` | 2603107 backdrop pixels outside targets and HUD |
+| `paused-overlay-drops-backdrop` | 0 backdrop pixels while paused |
+| `resume-restores-backdrop` | a fresh snapshot was taken on resume |
+| `blur-disabled-paints-only-targets-and-hud` | `backdrop=0 target=5664 hud=32736` with `overlay.blur=false` |
+| `hidden-overlay-clears-surface` | `paint_state visible=0 ... nonzero_pixels=0` |
+
+### Backdrop snapshot latency
+
+The backdrop is a snapshot, not a live filter, so it costs time once per entry
+into capturing:
+
+| Stage | Release build (four runs) |
+| --- | --- |
+| Screen grab (`StretchBlt` to 1/4 scale) | 27-48 ms |
+| Three-pass box blur of the 1/4-scale image | 12-13 ms |
+| Scale to full size, dim, premultiply | 62-64 ms |
+| **Total on entry to capturing** | **104-125 ms** |
+
+The result is above a single 60 Hz frame, so the design's paint-first fallback is
+in use: the target and HUD are presented first, the backdrop is captured after
+that frame is on screen, and the blur appears in the frame that follows. The log
+shows the order:
+
+```
+t=151 session_start started_at_ms=1796355090123 blur=1
+t=165 paint_state visible=1 capturing=1 paused=0 ... target_pixels=5664 backdrop_pixels=0 hud_pixels=32736
+t=291 backdrop_captured scale=4 radius=10 passes=3 grab_ms=48 blur_ms=12 compose_ms=64 elapsed_ms=125
+t=307 paint_state visible=1 capturing=1 paused=0 ... target_pixels=6077 backdrop_pixels=2603107 hud_pixels=32736
+```
+
+So the user sees the target cost-free and the desktop blurs in ~0.13 s later,
+instead of staring at an unchanged desktop for that long. Debug builds take
+~1120 ms and are not used for judging feel. The blur is therefore visible
+evidence of an active session that arrives slightly after the session starts,
+not an instantaneous effect.
+
+### Session, metrics and persistence
+
+One probe session, with the log lines as recorded:
+
+```
+t=275 backdrop_captured scale=4 radius=10 passes=3 grab_ms=38 blur_ms=12 compose_ms=64 elapsed_ms=115
+t=275 session_start started_at_ms=1796354990372 blur=1
+t=275 target x=1119 y=535 r=42
+t=701 target x=2475 y=666 r=42
+t=783 pause reason=shortcut
+t=1322 target x=407 y=864 r=42
+t=1562 target x=1271 y=444 r=42
+t=1582 pause reason=foreground
+t=1718 session_end mode=classic hits=2 misses=1 accuracy=0.667 duration_ms=884 stored=inserted row=1
+```
+
+- Two hits moved the target each time (`x=1119 y=535` to `x=2475 y=666`, and
+  later `x=407 y=864` to `x=1271 y=444`), so a hit does not re-present the same
+  point.
+- One gap click was counted as a miss, giving `accuracy=0.667` for
+  `hits=2, misses=1`.
+- `duration_ms=884` excludes both paused stretches, which together account for
+  roughly 1.4 s of wall-clock time in that session.
+- The result landed in SQLite (`stored=inserted row=1`) in the probe's own
+  temporary data directory, which the probe sets through
+  `AIM_ANYWHERE_DATA_DIR` so an acceptance run never touches the real profile.
+
+### Not covered
+
+- No human has yet clicked a gap on purpose while a session runs. The gap miss
+  is proven by the probe's injected click; the human checks stay in
+  `docs/poc/visibility-focus-checklist.md`.
+- The backdrop is a snapshot, so scrolling or moving a window below during a
+  session leaves a stale image behind the blur. That is the accepted trade for a
+  one-off 115 ms cost; a live filter would need composition the layered window
+  cannot do per-pixel.
+- Mixed-DPI monitors remain unverified, as before.
+
 ## Known limitations observed
 
 - Packaged Store applications (Notepad on Windows 11) do not expose their window
@@ -177,7 +295,7 @@ silently broken overlay rather than an error:
 
 ## Verdict
 
-Go for the Classic training phase. The named browser (Chrome) and editor (Zed)
+Go for the Classic training phase (implemented; see the section above). The named browser (Chrome) and editor (Zed)
 confirmation is recorded above: the overlay appears above both, takes no focus,
 and keeps their focused child window focused across hide and show. The behaviour the
 product depends on — a transparent, topmost, non-activating overlay whose

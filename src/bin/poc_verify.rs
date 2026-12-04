@@ -41,7 +41,7 @@ mod real {
         WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
-    use aim_anywhere::geometry::{Rect, TargetLayout};
+    use aim_anywhere::geometry::Rect;
     use aim_anywhere::hotkeys;
     use aim_anywhere::win::{sys, EventLog};
 
@@ -212,10 +212,16 @@ mod real {
             "probe_work_area left={} top={} right={} bottom={}",
             work_area.left, work_area.top, work_area.right, work_area.bottom
         ));
-        let expected_layout = TargetLayout::for_work_area(work_area);
+
+        let data_dir = fresh_data_dir("base");
+        let log_path = options.log.clone();
 
         let base = create_base_window(work_area)?;
         let _base_guard = WindowGuard(base);
+        // Create the second application window up front: creating it later
+        // would activate it and pause the session before the probe is watching.
+        let other = create_base_window(work_area)?;
+        let _other_guard = WindowGuard(other);
         force_foreground(base);
         pump_loop(Duration::from_millis(200));
         let foreground = unsafe { GetForegroundWindow() };
@@ -225,14 +231,13 @@ mod real {
             format!("foreground={}", hwnd_id(foreground)),
         );
 
-        let log_path = options.log.clone();
         let overlay_exe = sibling_executable("aim-anywhere.exe")
             .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
         log.event(&format!(
             "probe_spawn_overlay path={}",
             overlay_exe.display()
         ));
-        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path)?;
+        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path, Some(&data_dir))?;
 
         let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
             find_window_by_class(OVERLAY_CLASS)
@@ -260,14 +265,12 @@ mod real {
             return Ok(());
         }
 
-        // 1. Overlay starts hidden and out of the way.
         checks.record(
             "overlay-starts-hidden",
             !is_visible(overlay),
             "window not visible before the first shortcut",
         );
 
-        // 2. Window styles that provide transparency and never-activate.
         let ex_style = window_ex_style(overlay);
         let required = [
             ("WS_EX_LAYERED", 0x0008_0000isize),
@@ -290,7 +293,6 @@ mod real {
             },
         );
 
-        // 3. The overlay really owns the global shortcut.
         let conflict = try_register_probe_hotkey();
         checks.record(
             "shortcut-owned-by-overlay",
@@ -309,18 +311,30 @@ mod real {
             }
         }
 
-        // 4. Showing the overlay keeps the base window in the foreground.
+        // 1. Showing the overlay starts a session and keeps the base window in
+        //    the foreground.
+        let starts = count_occurrences(&log_path, "session_start");
         let shows = count_occurrences(&log_path, "state visible=1");
         log.event("probe_hotkey_sent show_hide");
         send_hotkey(hotkeys::SHOW_HIDE_VK);
         let shown = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-            (is_visible(overlay) && count_occurrences(&log_path, "state visible=1") > shows)
+            (is_visible(overlay)
+                && count_occurrences(&log_path, "state visible=1") > shows
+                && count_occurrences(&log_path, "session_start") > starts)
                 .then_some(())
         });
         checks.record(
             "shortcut-shows-overlay",
             shown.is_some(),
-            "Ctrl+Alt+A made the overlay visible",
+            format!(
+                "{} made the overlay visible",
+                hotkeys::SHOW_HIDE_DESCRIPTION
+            ),
+        );
+        checks.record(
+            "session-starts-on-show",
+            count_occurrences(&log_path, "session_start") > starts,
+            "showing the overlay began a training session",
         );
         pump_loop(Duration::from_millis(300));
         checks.record(
@@ -333,12 +347,10 @@ mod real {
             is_above(overlay, base),
             format!("{} is above {}", hwnd_id(overlay), hwnd_id(base)),
         );
-
         if let Some(rect) = window_rect(overlay) {
-            let covers = rect_matches(rect, work_area, 2);
             checks.record(
                 "overlay-covers-work-area",
-                covers,
+                rect_matches(rect, work_area, 2),
                 format!(
                     "window=({},{},{},{}) work=({},{},{},{})",
                     rect.left,
@@ -355,186 +367,250 @@ mod real {
             checks.fail("overlay-covers-work-area", "GetWindowRect failed");
         }
 
-        // 5. The logged target layout matches the deterministic layout.
-        let logged = read_log(&log_path);
-        let logged_targets = parse_targets(&logged);
-        let layout_matches = logged_targets.len() == expected_layout.targets.len()
-            && logged_targets
-                .iter()
-                .zip(expected_layout.targets.iter())
-                .all(|((x, y, r), t)| *x == t.x && *y == t.y && *r == t.radius);
-        checks.record(
-            "logged-layout-matches-model",
-            layout_matches,
-            format!(
-                "overlay={logged_targets:?} model={:?}",
-                expected_layout
-                    .targets
-                    .iter()
-                    .map(|t| (t.x, t.y, t.radius))
-                    .collect::<Vec<_>>()
-            ),
-        );
-        if !layout_matches {
-            return Ok(());
+        // 2. The first target is presented inside the work area.
+        let first_target = wait_for_target(&log_path);
+        match first_target {
+            Some((x, y, r)) => {
+                let inside = work_area.contains(x, y)
+                    && x - r >= work_area.left
+                    && x + r <= work_area.right
+                    && y - r >= work_area.top
+                    && y + r <= work_area.bottom;
+                checks.record(
+                    "target-inside-work-area",
+                    inside,
+                    format!("target=({x},{y}) r={r}"),
+                );
+            }
+            None => checks.fail("target-inside-work-area", "no target was logged"),
         }
 
-        let target = expected_layout.targets[0];
-        let non_target = (target.x, target.y + 160);
-
-        // 6. Pointer routing: WindowFromPoint asks the window manager exactly
-        //    the question the mouse does, without injecting any input.
+        // 3. A capturing overlay paints the target, the backdrop and the HUD.
         let painted = poll_until(Duration::from_secs(3), Duration::from_millis(40), || {
-            read_log(&log_path)
-                .lines()
-                .filter(|line| line.contains("paint_state"))
-                .last()
-                .map(str::to_string)
+            last_line_of(&read_log(&log_path), "paint_state")
         });
-        let painted_pixels = painted
-            .as_deref()
-            .and_then(|line| line.split("nonzero_pixels=").nth(1))
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
+        let painted = painted.unwrap_or_default();
+        let nonzero = field_i64(&painted, "nonzero_pixels=").unwrap_or(0);
+        let target_pixels = field_i64(&painted, "target_pixels=").unwrap_or(0);
+        let backdrop_pixels = field_i64(&painted, "backdrop_pixels=").unwrap_or(0);
+        let hud_pixels = field_i64(&painted, "hud_pixels=").unwrap_or(0);
         checks.record(
             "overlay-surface-painted",
-            painted_pixels > 0,
-            format!("{painted_pixels} non-transparent pixels in the layered surface"),
+            nonzero > 0,
+            format!("{nonzero} non-transparent pixels"),
+        );
+        checks.record(
+            "overlay-target-painted",
+            target_pixels > 0,
+            format!("{target_pixels} pixels inside the target radius"),
+        );
+        checks.record(
+            "overlay-hud-painted",
+            hud_pixels > 0,
+            format!("{hud_pixels} pixels in the HUD panel"),
+        );
+        checks.record(
+            "overlay-backdrop-blurs-while-capturing",
+            backdrop_pixels > 10_000,
+            format!("{backdrop_pixels} blurred backdrop pixels outside target and HUD"),
+        );
+        let capture_ms = last_field_of(&read_log(&log_path), "backdrop_captured", "elapsed_ms=")
+            .and_then(|value| value.parse::<u64>().ok());
+        checks.record(
+            "backdrop-capture-latency-recorded",
+            capture_ms.is_some(),
+            format!("snapshot + blur took {:?} ms", capture_ms),
+        );
+        println!(
+            "probe backdrop: snapshot+blur+upsample = {:?} ms (one capturing entry)",
+            capture_ms
         );
 
-        let routed_target = hit_test(overlay, target.x, target.y);
+        // 4. Pointer routing under the capture contract: the overlay owns every
+        //    point in the work area, not only the target.
+        let Some((target_x, target_y, target_radius)) = first_target else {
+            return Ok(());
+        };
+        let gap = gap_point(work_area, (target_x, target_y), target_radius);
+        let routed_target = hit_test(overlay, target_x, target_y);
         checks.record(
             "overlay-hittest-target-is-client",
             routed_target == HT_CLIENT,
-            format!("WM_NCHITTEST({}, {}) = {routed_target}", target.x, target.y),
+            format!("WM_NCHITTEST({target_x}, {target_y}) = {routed_target}"),
         );
-        let routed_gap = hit_test(overlay, non_target.0, non_target.1);
+        let routed_gap = hit_test(overlay, gap.0, gap.1);
         checks.record(
-            "overlay-hittest-gap-is-transparent",
-            routed_gap == HT_TRANSPARENT,
-            format!(
-                "WM_NCHITTEST({}, {}) = {routed_gap}",
-                non_target.0, non_target.1
-            ),
+            "overlay-hittest-gap-is-client",
+            routed_gap == HT_CLIENT,
+            format!("WM_NCHITTEST({}, {}) = {routed_gap}", gap.0, gap.1),
         );
-
-        // OS-level routing: the same lookup the mouse uses. A point outside
-        // every target must resolve to the application below the overlay.
-        let point_routed_gap = window_from_point(non_target.0, non_target.1);
+        let point_gap = window_from_point(gap.0, gap.1);
         checks.record(
-            "overlay-windowfrompoint-gap-below-overlay",
-            point_routed_gap != overlay,
+            "overlay-windowfrompoint-gap-is-overlay",
+            point_gap == overlay,
             format!(
                 "WindowFromPoint({}, {}) = {}",
-                non_target.0,
-                non_target.1,
-                hwnd_id(point_routed_gap)
+                gap.0,
+                gap.1,
+                hwnd_id(point_gap)
             ),
         );
-        let point_routed_target = window_from_point(target.x, target.y);
+        let point_target = window_from_point(target_x, target_y);
         checks.record(
             "overlay-windowfrompoint-target-is-overlay",
-            point_routed_target == overlay,
+            point_target == overlay,
             format!(
-                "WindowFromPoint({}, {}) = {}",
-                target.x,
-                target.y,
-                hwnd_id(point_routed_target)
+                "WindowFromPoint({target_x}, {target_y}) = {}",
+                hwnd_id(point_target)
             ),
         );
 
-        // 7. Interaction bookkeeping: post the click message the window manager
-        //    would deliver after the routing decision above.
-        let before_hits = count_occurrences(&log_path, " hit target=");
-        post_click(overlay, (target.x, target.y), expected_layout.work_area);
+        // 5. A click on the target is a hit and moves the target.
+        let hud_before = hud_hash(&read_log(&log_path));
+        let hits_before = count_occurrences(&log_path, "hit x=");
+        post_click(overlay, (target_x, target_y), work_area);
         let hit_seen = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
-            (count_occurrences(&log_path, " hit target=") > before_hits).then_some(())
+            (count_occurrences(&log_path, "hit x=") > hits_before).then_some(())
         });
         checks.record(
-            "overlay-counts-target-click",
+            "session-counts-target-click",
             hit_seen.is_some(),
-            format!("posted a click at ({}, {})", target.x, target.y),
+            format!("posted a click at ({target_x}, {target_y})"),
         );
-        let before_hits = count_occurrences(&log_path, " hit target=");
-        post_click(
-            overlay,
-            (non_target.0, non_target.1),
-            expected_layout.work_area,
-        );
-        let ignored = poll_until(Duration::from_secs(2), Duration::from_millis(30), || {
-            (count_occurrences(&log_path, " click_ignored") > 0).then_some(())
+        let hud_changed = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+            let current = hud_hash(&read_log(&log_path));
+            (current.is_some() && current != hud_before).then_some(current)
         });
         checks.record(
-            "overlay-falls-through-gap-click",
-            ignored.is_some() && count_occurrences(&log_path, " hit target=") == before_hits,
-            "a click outside every target was not counted as a hit",
+            "hud-updates-with-session",
+            hud_changed.is_some(),
+            format!("HUD hash {hud_before:?} -> {:?}", hud_changed.flatten()),
+        );
+        let moved = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+            let current = wait_for_target(&log_path);
+            (current != first_target).then_some(current)
+        });
+        checks.record(
+            "target-moves-after-hit",
+            moved.is_some(),
+            format!("first={first_target:?} second={moved:?}"),
+        );
+        let Some((second_x, second_y, second_radius)) = moved.flatten() else {
+            return Ok(());
+        };
+
+        // 6. A click off the target is recorded as a miss: the reason the
+        //    overlay now captures the whole surface.
+        let misses_before = count_occurrences(&log_path, "miss x=");
+        let gap = gap_point(work_area, (second_x, second_y), second_radius);
+        post_click(overlay, gap, work_area);
+        let miss_seen = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+            (count_occurrences(&log_path, "miss x=") > misses_before).then_some(())
+        });
+        checks.record(
+            "session-counts-gap-click-as-miss",
+            miss_seen.is_some(),
+            format!("posted a click at ({}, {})", gap.0, gap.1),
         );
 
-        // 8. Pause stops input handling without hiding the overlay.
-        let pauses = count_occurrences(&log_path, "paused=1");
+        // 7. Pause releases the mouse and drops the backdrop, keeping targets.
+        let pauses = count_occurrences(&log_path, "pause reason=shortcut");
         log.event("probe_hotkey_sent pause");
         send_hotkey(hotkeys::PAUSE_VK);
         let paused = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-            (count_occurrences(&log_path, "paused=1") > pauses).then_some(())
+            (count_occurrences(&log_path, "pause reason=shortcut") > pauses).then_some(())
         });
         checks.record(
-            "pause-shortcut-toggles-pause",
+            "pause-shortcut-pauses-session",
             paused.is_some(),
-            format!("{} toggled the pause state", hotkeys::PAUSE_DESCRIPTION),
+            format!("{} paused the session", hotkeys::PAUSE_DESCRIPTION),
         );
         checks.record(
             "paused-overlay-stays-visible",
             is_visible(overlay),
             "paused overlay stays on screen but inert",
         );
-        let routed_paused = hit_test(overlay, target.x, target.y);
+        let (second_x, second_y, second_radius) =
+            wait_for_target(&log_path).unwrap_or((second_x, second_y, second_radius));
+        let routed_paused = hit_test(overlay, second_x, second_y);
         checks.record(
             "paused-overlay-hittest-is-transparent",
             routed_paused == HT_TRANSPARENT,
+            format!("while paused WM_NCHITTEST({second_x}, {second_y}) = {routed_paused}"),
+        );
+        // A per-pixel-alpha layered window is still reported by
+        // `WindowFromPoint` wherever it has any alpha, so the release evidence
+        // is `WM_NCHITTEST` (asserted above) plus an unpainted point, where the
+        // window is genuinely absent from the hit test.
+        let paused_gap = gap_point(work_area, (second_x, second_y), second_radius);
+        let paused_point = window_from_point(paused_gap.0, paused_gap.1);
+        checks.record(
+            "paused-unpainted-point-reaches-window-below",
+            paused_point != overlay,
             format!(
-                "while paused WM_NCHITTEST({}, {}) = {routed_paused}",
-                target.x, target.y
+                "WindowFromPoint({}, {}) = {}",
+                paused_gap.0,
+                paused_gap.1,
+                hwnd_id(paused_point)
             ),
         );
-        let before_hits = count_occurrences(&log_path, " hit target=");
-        post_click(overlay, (target.x, target.y), expected_layout.work_area);
+        let paused_paint = last_line_of(&read_log(&log_path), "paint_state").unwrap_or_default();
+        let paused_backdrop = field_i64(&paused_paint, "backdrop_pixels=").unwrap_or(-1);
+        let paused_targets = field_i64(&paused_paint, "target_pixels=").unwrap_or(0);
+        checks.record(
+            "paused-overlay-drops-backdrop",
+            paused_backdrop == 0,
+            format!("{paused_backdrop} backdrop pixels while paused"),
+        );
+        checks.record(
+            "paused-overlay-keeps-targets",
+            paused_targets > 0,
+            format!("{paused_targets} target pixels while paused"),
+        );
+        let hits_before = count_occurrences(&log_path, "hit x=");
+        post_click(overlay, (second_x, second_y), work_area);
         std::thread::sleep(Duration::from_millis(250));
         checks.record(
             "paused-overlay-ignores-clicks",
-            count_occurrences(&log_path, " hit target=") == before_hits,
+            count_occurrences(&log_path, "hit x=") == hits_before,
             "paused overlay logged no hit",
         );
 
-        // 9. Resume restores interaction.
-        let resumes = count_occurrences(&log_path, "paused=0");
+        // 8. Resume restores capture, including a fresh backdrop.
+        let resumes = count_occurrences(&log_path, "resume");
         log.event("probe_hotkey_sent pause");
         send_hotkey(hotkeys::PAUSE_VK);
         let resumed = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-            (count_occurrences(&log_path, "paused=0") > resumes).then_some(())
+            (count_occurrences(&log_path, "resume") > resumes).then_some(())
         });
         checks.record(
-            "resume-shortcut-restores-input",
+            "resume-shortcut-restores-capture",
             resumed.is_some(),
-            format!(
-                "second {} cleared the pause state",
-                hotkeys::PAUSE_DESCRIPTION
-            ),
+            format!("{} resumed the session", hotkeys::PAUSE_DESCRIPTION),
         );
-        let routed_resumed = hit_test(overlay, target.x, target.y);
+        let (resumed_x, resumed_y, _) =
+            wait_for_target(&log_path).unwrap_or((second_x, second_y, second_radius));
+        let routed_resumed = hit_test(overlay, resumed_x, resumed_y);
         checks.record(
             "resumed-overlay-hittest-is-client",
             routed_resumed == HT_CLIENT,
-            format!(
-                "after resume WM_NCHITTEST({}, {}) = {routed_resumed}",
-                target.x, target.y
-            ),
+            format!("after resume WM_NCHITTEST({resumed_x}, {resumed_y}) = {routed_resumed}"),
         );
-        let before_hits = count_occurrences(&log_path, " hit target=");
-        post_click(overlay, (target.x, target.y), expected_layout.work_area);
+        let backdrop_after_resume =
+            poll_until(Duration::from_secs(3), Duration::from_millis(40), || {
+                let line = last_line_of(&read_log(&log_path), "paint_state")?;
+                (field_i64(&line, "backdrop_pixels=")? > 10_000).then_some(())
+            });
+        checks.record(
+            "resume-restores-backdrop",
+            backdrop_after_resume.is_some(),
+            "a new blurred snapshot was taken on resume",
+        );
+        let hits_before = count_occurrences(&log_path, "hit x=");
+        post_click(overlay, (resumed_x, resumed_y), work_area);
         let hit_after_resume =
             poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
-                (count_occurrences(&log_path, " hit target=") > before_hits).then_some(())
+                (count_occurrences(&log_path, "hit x=") > hits_before).then_some(())
             });
         checks.record(
             "resumed-overlay-counts-target-click",
@@ -542,12 +618,35 @@ mod real {
             "click on a target was counted after resume",
         );
 
-        // 10. Hiding removes the overlay from input handling entirely.
+        // 9. Another application taking the foreground pauses the session, so
+        //    the mouse is never captured while the user is elsewhere.
+        let foreground_pauses = count_occurrences(&log_path, "pause reason=foreground");
+        force_foreground(other);
+        let paused_by_foreground =
+            poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                (count_occurrences(&log_path, "pause reason=foreground") > foreground_pauses)
+                    .then_some(())
+            });
+        checks.record(
+            "foreground-change-pauses-session",
+            paused_by_foreground.is_some(),
+            format!("foreground moved to {}", hwnd_id(other)),
+        );
+        let released = hit_test(overlay, resumed_x, resumed_y);
+        checks.record(
+            "foreground-change-releases-input",
+            released == HT_TRANSPARENT,
+            format!("WM_NCHITTEST({resumed_x}, {resumed_y}) = {released}"),
+        );
+        force_foreground(base);
+
+        // 10. Hiding ends the session and stores its metrics.
         let hides = count_occurrences(&log_path, "state visible=0");
+        let ends = count_occurrences(&log_path, "session_end");
         log.event("probe_hotkey_sent show_hide");
         send_hotkey(hotkeys::SHOW_HIDE_VK);
         let hidden = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-            (!is_visible(overlay) && count_occurrences(&log_path, "state visible=0") > hides)
+            (!is_visible(overlay) && count_occurrences(&log_path, "session_end") > ends)
                 .then_some(())
         });
         checks.record(
@@ -555,14 +654,42 @@ mod real {
             hidden.is_some(),
             format!("{} hid the overlay", hotkeys::SHOW_HIDE_DESCRIPTION),
         );
-        let routed_hidden = hit_test(overlay, target.x, target.y);
+        checks.record(
+            "session-ends-on-hide",
+            count_occurrences(&log_path, "state visible=0") > hides,
+            "hiding the overlay ended the session",
+        );
+        let end_line = last_line_of(&read_log(&log_path), "session_end").unwrap_or_default();
+        let end_hits = field_i64(&end_line, "hits=").unwrap_or(-1);
+        let end_misses = field_i64(&end_line, "misses=").unwrap_or(-1);
+        checks.record(
+            "session-metrics-match-clicks",
+            end_hits >= 2 && end_misses >= 1,
+            format!("hits={end_hits} misses={end_misses}"),
+        );
+        let stored = last_field_of(&end_line, "", "stored=").unwrap_or_default();
+        checks.record(
+            "session-result-stored",
+            stored.starts_with("inserted"),
+            format!("stored={stored}"),
+        );
+        let routed_hidden = hit_test(overlay, resumed_x, resumed_y);
+        let cleared = last_line_of(&read_log(&log_path), "paint_state visible=0");
+        checks.record(
+            "hidden-overlay-clears-surface",
+            cleared
+                .as_ref()
+                .and_then(|line| field_i64(line, "nonzero_pixels="))
+                .is_some_and(|painted| painted == 0),
+            match &cleared {
+                Some(line) => line.clone(),
+                None => "no hidden paint_state line".to_string(),
+            },
+        );
         checks.record(
             "hidden-overlay-hittest-is-transparent",
             routed_hidden == HT_TRANSPARENT,
-            format!(
-                "while hidden WM_NCHITTEST({}, {}) = {routed_hidden}",
-                target.x, target.y
-            ),
+            format!("while hidden WM_NCHITTEST({resumed_x}, {resumed_y}) = {routed_hidden}"),
         );
 
         // 11. Exit unregisters the shortcuts and stops the process.
@@ -596,14 +723,124 @@ mod real {
                 let _ = UnregisterHotKey(None, PROBE_HOTKEY_ID);
             }
         }
-
         checks.record(
             "overlay-process-logged-exit",
             cleanup.contains("process_exit"),
             "overlay logged its final state",
         );
 
+        run_without_blur(options, log, checks, work_area)?;
         Ok(())
+    }
+
+    /// Second run with `overlay.blur = false`: the backdrop must disappear while
+    /// the target and the HUD stay.
+    fn run_without_blur(
+        options: &Options,
+        log: &mut EventLog,
+        checks: &mut Checks,
+        work_area: Rect,
+    ) -> AnyResult<()> {
+        let data_dir = fresh_data_dir("no-blur");
+        std::fs::write(
+            data_dir.join("config.json"),
+            r#"{ "overlay": { "blur": false } }"#,
+        )
+        .map_err(|error| format!("cannot write the blur config: {error}"))?;
+        let log_path = options.log.with_extension("noblur.log");
+        let mut log_handle = EventLog::create(&log_path)?;
+        log_handle.event(&format!(
+            "probe_run=blur-disabled data_dir={}",
+            data_dir.display()
+        ));
+        let overlay_exe = sibling_executable("aim-anywhere.exe")
+            .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
+        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path, Some(&data_dir))?;
+        let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            find_window_by_class(OVERLAY_CLASS)
+        }) else {
+            checks.fail("blur-disabled-overlay-created", "overlay never appeared");
+            return Ok(());
+        };
+        let registered = poll_log(&log_path, "hotkeys_registered", Duration::from_secs(5));
+        if !registered {
+            checks.fail("blur-disabled-shortcuts", "hotkeys were not registered");
+            return Ok(());
+        }
+        // Synthetic chords occasionally get swallowed; retry before failing.
+        let mut painted = None;
+        for _ in 0..3 {
+            log.event("probe_hotkey_sent show_hide");
+            send_hotkey(hotkeys::SHOW_HIDE_VK);
+            painted = poll_until(Duration::from_secs(3), Duration::from_millis(40), || {
+                let line = last_line_of(&read_log(&log_path), "paint_state")?;
+                (is_visible(overlay) && field_i64(&line, "target_pixels=")? > 0).then_some(line)
+            });
+            if painted.is_some() {
+                break;
+            }
+        }
+        match painted {
+            Some(line) => {
+                let backdrop = field_i64(&line, "backdrop_pixels=").unwrap_or(-1);
+                let targets = field_i64(&line, "target_pixels=").unwrap_or(0);
+                let hud = field_i64(&line, "hud_pixels=").unwrap_or(0);
+                checks.record(
+                    "blur-disabled-paints-only-targets-and-hud",
+                    backdrop == 0 && targets > 0 && hud > 0,
+                    format!("backdrop={backdrop} target={targets} hud={hud}"),
+                );
+            }
+            None => checks.fail(
+                "blur-disabled-paints-only-targets-and-hud",
+                "no painted frame while capturing",
+            ),
+        }
+        log_handle.event(&format!(
+            "probe_run=blur-disabled finished work_area={}x{}",
+            work_area.width(),
+            work_area.height()
+        ));
+        unsafe { PostMessageW(Some(overlay), WM_CLOSE, WPARAM(0), LPARAM(0))? };
+        let _ = overlay_child.wait_exit(Duration::from_secs(5));
+        overlay_child.disarm();
+        Ok(())
+    }
+
+    /// A point inside the work area that is comfortably away from the target.
+    fn gap_point(work_area: Rect, target: (i32, i32), radius: i32) -> (i32, i32) {
+        let margin = radius + 80;
+        let candidates = [
+            (work_area.left + 40, work_area.bottom - 40),
+            (work_area.right - 40, work_area.bottom - 40),
+            (work_area.left + 40, work_area.top + 40),
+            (work_area.right - 40, work_area.top + 40),
+        ];
+        for candidate in candidates {
+            let dx = i64::from(candidate.0) - i64::from(target.0);
+            let dy = i64::from(candidate.1) - i64::from(target.1);
+            if dx * dx + dy * dy > i64::from(margin) * i64::from(margin) {
+                return candidate;
+            }
+        }
+        (work_area.left + 40, work_area.bottom - 40)
+    }
+
+    /// The most recent HUD hash the overlay logged.
+    fn hud_hash(log: &str) -> Option<u64> {
+        let line = last_line_of(log, "paint_state")?;
+        u64::from_str_radix(&last_field_of(&line, "", "hud_hash=")?, 16).ok()
+    }
+
+    /// The most recent target the overlay logged.
+    fn wait_for_target(log_path: &Path) -> Option<(i32, i32, i32)> {
+        let log = read_log(log_path);
+        let line = last_line_of(&log, "target x=")?;
+        Some((
+            field_i64(&line, "x=")? as i32,
+            field_i64(&line, "y=")? as i32,
+            field_i64(&line, "r=")? as i32,
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -616,7 +853,7 @@ mod real {
         let before = enumerate_windows();
         log.event(&format!("probe_spawn_external program={program}"));
 
-        let mut external = ChildGuard::spawn_with_args(program, arguments, &options.log)?;
+        let mut external = ChildGuard::spawn_with_args(program, arguments, &options.log, None)?;
         let Some(target) = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
             enumerate_windows()
                 .into_iter()
@@ -659,7 +896,8 @@ mod real {
 
         let overlay_exe = sibling_executable("aim-anywhere.exe")
             .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
-        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &options.log)?;
+        let data_dir = fresh_data_dir("external");
+        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &options.log, Some(&data_dir))?;
         let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
             find_window_by_class(OVERLAY_CLASS)
         }) else {
@@ -864,11 +1102,16 @@ mod real {
     }
 
     impl ChildGuard {
-        fn spawn(program: &Path, log: &Path) -> AnyResult<Self> {
-            Self::spawn_with_args(program.to_string_lossy().as_ref(), &[], log)
+        fn spawn(program: &Path, log: &Path, data_dir: Option<&Path>) -> AnyResult<Self> {
+            Self::spawn_with_args(program.to_string_lossy().as_ref(), &[], log, data_dir)
         }
 
-        fn spawn_with_args(program: &str, arguments: &[String], log: &Path) -> AnyResult<Self> {
+        fn spawn_with_args(
+            program: &str,
+            arguments: &[String],
+            log: &Path,
+            data_dir: Option<&Path>,
+        ) -> AnyResult<Self> {
             // Capture stderr so a child that cannot even open its log leaves a
             // trace (a GUI binary has no console of its own).
             let stderr_path = log.with_extension("stderr.log");
@@ -879,9 +1122,13 @@ mod real {
                 .open(&stderr_path)
                 .map(Stdio::from)
                 .unwrap_or_else(|_| Stdio::null());
-            let child = Command::new(program)
-                .args(arguments)
-                .env("AIM_ANYWHERE_POC_LOG", log)
+            let mut command = Command::new(program);
+            command.args(arguments).env("AIM_ANYWHERE_POC_LOG", log);
+            // Keep the run's settings and scores out of the real profile.
+            if let Some(directory) = data_dir {
+                command.env(aim_anywhere::paths::DATA_DIR_ENV, directory);
+            }
+            let child = command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(stderr)
@@ -1182,6 +1429,34 @@ mod real {
         }
     }
 
+    /// Parse `key=value` out of one log line.
+    fn field_i64(line: &str, key: &str) -> Option<i64> {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(key)?.parse().ok())
+    }
+
+    fn last_line_of(log: &str, needle: &str) -> Option<String> {
+        log.lines()
+            .filter(|line| line.contains(needle))
+            .next_back()
+            .map(str::to_string)
+    }
+
+    fn last_field_of(line: &str, _marker: &str, key: &str) -> Option<String> {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(key))
+            .map(str::to_string)
+    }
+
+    /// A per-run data directory so settings and scores never touch the profile.
+    fn fresh_data_dir(tag: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("aim-anywhere-probe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let _ = std::fs::create_dir_all(&directory);
+        directory
+    }
+
     fn poll_until<T>(
         timeout: Duration,
         interval: Duration,
@@ -1219,34 +1494,6 @@ mod real {
             count_occurrences(path, needle).gt(&0).then_some(())
         })
         .is_some()
-    }
-
-    /// Parse `layout target=<n> x=<x> y=<y> r=<r>` lines.
-    fn parse_targets(log: &str) -> Vec<(i32, i32, i32)> {
-        let mut targets = Vec::new();
-        for line in log.lines() {
-            if let Some(rest) = line.split("layout target=").nth(1) {
-                let mut fields = rest.split_whitespace();
-                let _index = fields.next();
-                let mut x = None;
-                let mut y = None;
-                let mut r = None;
-                for field in fields {
-                    if let Some(value) = field.strip_prefix("x=") {
-                        x = value.parse().ok();
-                    } else if let Some(value) = field.strip_prefix("y=") {
-                        y = value.parse().ok();
-                    } else if let Some(value) = field.strip_prefix("r=") {
-                        r = value.parse().ok();
-                    }
-                }
-                if let (Some(x), Some(y), Some(r)) = (x, y, r) {
-                    targets.push((x, y, r));
-                }
-            }
-        }
-        targets.sort_unstable();
-        targets
     }
 
     fn sibling_executable(name: &str) -> Option<PathBuf> {
