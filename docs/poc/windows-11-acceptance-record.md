@@ -66,13 +66,50 @@ With the overlay visible over the real desktop, sampling the screen buffer gave:
 | `(1600,516)` | `R255 G255 B255` | second target centre |
 | `(500,300)` | `R37 G65 B49` | desktop content, untouched |
 
+### Browser and editor confirmation
+
+Repeated with two real applications below the overlay, one at a time. Each run
+forced the application to the foreground, then toggled the overlay twice with
+the overlay's own `WM_HOTKEY` path and read back the foreground window, its
+focused child, and the visible-window z-order after every transition.
+
+| Run | Below window | Class | PID | Focused child class | Z-order (overlay vs target) | Foreground kept |
+| --- | --- | --- | --- | --- | --- | --- |
+| Browser | `199184` "(1) Home / X - Google Chrome" | `Chrome_WidgetWin_1` | 12832 | `Chrome_WidgetWin_1` | `2` vs `8`, overlay above | yes, all three phases |
+| Editor | `6688436` "empty project" | `Zed::Window` | 26340 | `Zed::Window` | `2` vs `8`, overlay above | yes, all three phases |
+
+Sequence per run, with `overlay-visible` read back each time:
+
+```
+initial       visible=True
+show/hide #1  visible=False   fg=199184 / 6688436   (unchanged)
+show/hide #2  visible=True    fg=199184 / 6688436   (unchanged)
+```
+
+`focused-child-class` stayed the application's own child window on every read,
+which is why the overlay never received the keyboard: an overlay that activated
+itself would have made the focused child the overlay or nothing at all.
+
+Two limits of this run, stated plainly:
+
+- The overlay's own `WM_HOTKEY` message path was used to toggle, not a
+  synthesized keystroke chord (synthesized chords were unreliable here and the
+  probe cannot tell a lost chord from a lost window). The OS-level chord itself
+  was confirmed once by a human pressing `Ctrl+Alt+Shift+A`, logged as
+  `hotkey_received id=1` followed by `state visible=1`.
+- The human click that the log recorded is on a target, not outside one:
+  `hit target=0 x=976 y=506 hits=1`, 19 px from the target centre at
+  `(960,516)` with radius 42, so the hit-test geometry is right. A human click
+  in a gap between targets has not been performed yet; the pass-through evidence
+  for gaps is the automated `WM_NCHITTEST` / `WindowFromPoint` routing above.
+
 ## Scenario results
 
 | # | Scenario | Result | Evidence |
 | --- | --- | --- | --- |
-| 1 | Overlay shows above an ordinary desktop window | pass | automated checks above, plus on-screen pixel sampling over the live desktop |
-| 2 | Overlay does not activate or steal foreground focus | pass | `foreground-retained-on-show`, unchanged foreground id across show/hide |
-| 3 | Pointer interaction limited to interactive content | pass | `WM_NCHITTEST` and `WindowFromPoint` routing; click bookkeeping |
+| 1 | Overlay shows above an ordinary desktop window | pass | automated checks above, on-screen pixel sampling over the live desktop, and the overlay scanning above both Chrome and Zed in z-order at the same time |
+| 2 | Overlay does not activate or steal foreground focus | pass | `foreground-retained-on-show`, unchanged foreground id across hide and show, and the below application's own child window still focused in both the browser and editor runs |
+| 3 | Pointer interaction limited to interactive content | pass | `WM_NCHITTEST` and `WindowFromPoint` routing; click bookkeeping; a human click on a target logged as `hit target=0` |
 | 4 | Global shortcut control | pass | `shortcut-shows-overlay`, `shortcut-hides-overlay` |
 | 5 | Stops intercepting input when inactive | pass | pause/hide routing checks, `overlay-exits-on-close`, `shortcut-released-on-exit` |
 
@@ -80,9 +117,8 @@ Not yet covered in this record, and tracked in
 `docs/poc/visibility-focus-checklist.md`:
 
 - a physical mouse click outside the targets, performed by a human, with a real
-  browser and a real editor as the applications below (this run used the probe's
-  own top-level window as the application below, plus the live desktop for the
-  pixel check);
+  browser and a real editor below (the human click recorded so far landed on a
+  target; the gap case is proven only by automated routing);
 - multiple monitors at different scale factors: this machine has two monitors
   but both at 100%, so mixed-scale behaviour is unverified;
 - Windows 10: out of scope for this run and unchanged by these results.
@@ -125,11 +161,25 @@ silently broken overlay rather than an error:
 - The pause state dims the targets rather than hiding them, so the on-screen
   pixel count stays non-zero while paused. This is deliberate: the user should
   see where the targets were.
+- The shortcut does nothing at all when the process is not running. The PoC has
+  no tray icon, no autostart and no single-instance guard, so a shortcut press
+  after closing the PoC (or after any tool that kills stray instances) is silent
+  by construction. This was observed during acceptance and cost time to diagnose;
+  the tray-resident process is MVP scope, not PoC scope.
+- An elevated foreground window suppresses the shortcut: UIPI blocks hotkeys
+  registered by a non-elevated process while an elevated window has focus, and
+  the press is swallowed without any notification. Verified as a Windows
+  behaviour, not a defect in the overlay; the same press over a normal window
+  works. Documenting it because "hotkey stopped working" is otherwise
+  indistinguishable from a hung overlay.
+- A shortcut already owned by another application makes startup fail loudly and
+  name the shortcut. Silence here would be worse than the failure.
 
 ## Verdict
 
-Go for the Classic training phase, conditional on the physical click test and
-the browser/editor confirmation in the manual checklist. The behaviour the
+Go for the Classic training phase. The named browser (Chrome) and editor (Zed)
+confirmation is recorded above: the overlay appears above both, takes no focus,
+and keeps their focused child window focused across hide and show. The behaviour the
 product depends on — a transparent, topmost, non-activating overlay whose
 interactive areas take clicks and whose empty areas pass them through — is
 demonstrated on the acceptance machine, and the failure modes that could

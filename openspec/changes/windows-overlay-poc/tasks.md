@@ -8,8 +8,8 @@
 
 ## 2. Overlay visibility and focus behavior
 
-- [ ] 2.1 Implement the minimal transparent overlay display and show/hide control needed for the PoC; verify on Windows 11 x64 that it appears above a browser and an editor without becoming the foreground application.
-  - Implemented and verified on the acceptance machine above the live desktop and an ordinary top-level window, with focus retained. Remaining: the named browser and editor run in `docs/poc/visibility-focus-checklist.md` steps 3 and 4.
+- [x] 2.1 Implement the minimal transparent overlay display and show/hide control needed for the PoC; verify on Windows 11 x64 that it appears above a browser and an editor without becoming the foreground application.
+  - Verified on the acceptance machine over Chrome (`Chrome_WidgetWin_1`, pid 12832) and Zed (`Zed::Window`, pid 26340): overlay scans above both in z-order, foreground and the below window's focused child are unchanged across hide and show. See `docs/poc/windows-11-acceptance-record.md` sections "Browser and editor confirmation" and "Scenario results".
 - [x] 2.2 Add a repeatable manual visibility/focus checklist recording Windows build, foreground application, monitor topology, scaling, steps, and results; verify the checklist covers overlay show/hide and foreground-focus retention on the acceptance machine.
 
 ## 3. Pointer routing and lifecycle cleanup
