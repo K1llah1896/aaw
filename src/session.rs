@@ -234,11 +234,7 @@ impl Session {
             hits: self.hits,
             misses: self.misses,
             accuracy: self.accuracy(),
-            mean_reaction_ms: if self.reaction_samples == 0 {
-                None
-            } else {
-                Some(self.reaction_total_ms / self.reaction_samples)
-            },
+            mean_reaction_ms: self.reaction_total_ms.checked_div(self.reaction_samples),
             duration_ms: self.elapsed_ms(now_ms),
         }
     }
