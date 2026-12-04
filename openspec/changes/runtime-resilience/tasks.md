@@ -67,6 +67,8 @@
   `WindowFromPoint(3640, -526)=983286 overlay=1901740`.
 - Log rotation on the machine: a 1,200,000-byte `rot.log` became `rot.log.old`
   (1,200,000 bytes) and a fresh `rot.log` started with `t=1 start pid=…`.
+- CI: run 47297420257 — `logic (linux, no OS APIs)` success,
+  `windows x64 build` success.
 - Hook lifetime: `foreground_watch_installed` at `t=72`, and
   `hotkeys_unregistered tray_removed=1 foreground_watch_removed=1` followed by
   `foreground_watch_removed` and `process_exit` at the end of the run.
