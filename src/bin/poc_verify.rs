@@ -23,9 +23,15 @@ mod real {
     use std::time::{Duration, Instant};
 
     use windows::core::{w, BOOL, PCWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentThreadId, GetGuiResources, GetProcessTimes, OpenProcess,
+        GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, RegisterHotKey, SetFocus, UnregisterHotKey, KEYEVENTF_KEYUP, MOD_ALT,
         MOD_CONTROL,
@@ -34,11 +40,11 @@ mod real {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
         GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
         GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-        PeekMessageW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, GWL_EXSTYLE, GW_HWNDPREV,
-        GW_OWNER, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMAXIMIZED, WM_CLOSE, WM_LBUTTONDOWN, WM_NCHITTEST,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
+        GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMAXIMIZED, WM_CLOSE,
+        WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
     use aim_anywhere::geometry::Rect;
@@ -245,7 +251,8 @@ mod real {
             "probe_spawn_overlay path={}",
             overlay_exe.display()
         ));
-        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path, Some(&data_dir))?;
+        let mut overlay_child =
+            ChildGuard::spawn_allowing_panic(&overlay_exe, &log_path, Some(&data_dir))?;
 
         let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
             find_window_by_class(OVERLAY_CLASS)
@@ -937,7 +944,229 @@ mod real {
             }
         }
 
-        // 12. Exit unregisters the shortcuts and stops the process.
+        // 12. Input boundaries: the last client pixel still counts as ours and
+        //     is accounted exactly once, while a point one pixel outside the
+        //     occupied work area does not belong to the overlay at all.
+        if !is_visible(overlay) {
+            log.event("probe_hotkey_sent show_hide");
+            send_hotkey(hotkeys::SHOW_HIDE_VK);
+            poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                is_visible(overlay).then_some(())
+            });
+        }
+        match window_rect(overlay) {
+            Some(rect) => {
+                let area = Rect::new(rect.left, rect.top, rect.right, rect.bottom);
+                let edge = (area.right - 1, area.bottom - 1);
+                let marker = format!(" x={} y={} ", edge.0, edge.1);
+                let before = count_occurrences(&log_path, &marker);
+                post_click(overlay, edge, area);
+                let arrived = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+                    (count_occurrences(&log_path, &marker) > before).then_some(())
+                });
+                // A duplicate would arrive immediately after the first line, so
+                // give the message loop a moment before counting.
+                pump_loop(Duration::from_millis(300));
+                let after = count_occurrences(&log_path, &marker);
+                checks.record(
+                    "click-on-work-area-edge-counted-once",
+                    arrived.is_some() && after == before + 1,
+                    format!(
+                        "edge=({}, {}) lines={} (was {before}) area={area:?}",
+                        edge.0, edge.1, after
+                    ),
+                );
+
+                let outside = (area.right, area.top + 100);
+                let under = window_from_point(outside.0, outside.1);
+                checks.record(
+                    "click-outside-work-area-not-ours",
+                    under != overlay,
+                    format!(
+                        "WindowFromPoint({}, {})={} overlay={}",
+                        outside.0,
+                        outside.1,
+                        hwnd_id(under),
+                        hwnd_id(overlay)
+                    ),
+                );
+            }
+            None => {
+                checks.fail("click-on-work-area-edge-counted-once", "no window rect");
+                checks.fail("click-outside-work-area-not-ours", "no window rect");
+            }
+        }
+
+        // 13. A failure inside the window procedure is contained. The test
+        //     message panics while the state lock is held, so this also proves
+        //     that a poisoned lock does not leave the application mute.
+        let panics = count_occurrences(&log_path, "wnd_proc_panic");
+        let ends = count_occurrences(&log_path, "session_end mode=");
+        post_panic_test(overlay);
+        let contained = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (count_occurrences(&log_path, "wnd_proc_panic") > panics).then_some(())
+        });
+        let alive = unsafe { IsWindow(Some(overlay)).as_bool() };
+        let panic_line = last_line_of(&read_log(&log_path), "wnd_proc_panic").unwrap_or_default();
+        checks.record(
+            "panic-contained-keeps-running",
+            contained.is_some() && alive,
+            format!(
+                "panic_lines={} window_alive={alive} {panic_line}",
+                count_occurrences(&log_path, "wnd_proc_panic")
+            ),
+        );
+
+        let ended_by_panic = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            let end = last_line_of(&read_log(&log_path), "session_end mode=")?;
+            let ended = count_occurrences(&log_path, "session_end mode=") > ends
+                && end.contains("reason=panic");
+            ended.then_some(end)
+        });
+        let hidden_after_panic = last_line_of(&read_log(&log_path), "paint_state visible=0");
+        let cleared = hidden_after_panic
+            .as_ref()
+            .and_then(|line| field_i64(line, "nonzero_pixels="))
+            .is_some_and(|painted| painted == 0);
+        // The escaping shortcut proves the poisoned lock did not mute the
+        // application.
+        let shown_after = count_occurrences(&log_path, "state visible=1");
+        log.event("probe_hotkey_sent show_hide");
+        send_hotkey(hotkeys::SHOW_HIDE_VK);
+        let recovered = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (is_visible(overlay) && count_occurrences(&log_path, "state visible=1") > shown_after)
+                .then_some(())
+        });
+        checks.record(
+            "panic-contained-ends-session",
+            ended_by_panic.is_some() && cleared && recovered.is_some(),
+            format!(
+                "session_end={} paint_cleared={cleared} shortcut_after_panic={}",
+                ended_by_panic
+                    .map(|line| line
+                        .split(' ')
+                        .filter(|field| field.starts_with("reason="))
+                        .collect::<Vec<_>>()
+                        .join(" "))
+                    .unwrap_or_else(|| "none".to_string()),
+                recovered.is_some()
+            ),
+        );
+
+        // 14. Resource budgets: ten show/hide cycles with a session and a
+        //     backdrop each must not accumulate GDI or USER objects, and the
+        //     working set must settle rather than climb.
+        let handle = overlay_child.pid().and_then(process_handle);
+        match handle {
+            None => {
+                for name in [
+                    "gui-resources-stable",
+                    "working-set-stable",
+                    "idle-cpu-negligible",
+                ] {
+                    checks.fail(name, "the overlay process could not be opened");
+                }
+            }
+            Some(handle) => {
+                let mut samples: Vec<((u32, u32), usize)> = Vec::new();
+                let mut cycles_ok = true;
+                for cycle in 1..=10 {
+                    for target_visible in [false, true] {
+                        let marker = if target_visible {
+                            "state visible=1"
+                        } else {
+                            "state visible=0"
+                        };
+                        let before = count_occurrences(&log_path, marker);
+                        send_hotkey(hotkeys::SHOW_HIDE_VK);
+                        let changed =
+                            poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                                (count_occurrences(&log_path, marker) > before
+                                    && is_visible(overlay) == target_visible)
+                                    .then_some(())
+                            });
+                        if changed.is_none() {
+                            cycles_ok = false;
+                            break;
+                        }
+                    }
+                    if std::env::var("AIM_ANYWHERE_PROBE_VERBOSE").is_ok() {
+                        log.event(&format!(
+                            "probe_cycle index={cycle} gdi_user={:?} working_set={}",
+                            gui_resources(handle),
+                            working_set(handle)
+                        ));
+                    }
+                    samples.push((gui_resources(handle), working_set(handle)));
+                    if !cycles_ok {
+                        break;
+                    }
+                }
+                if samples.len() == 10 {
+                    let (first_gdi, first_user) = samples[0].0;
+                    let (last_gdi, last_user) = samples[9].0;
+                    let gdi_delta = last_gdi as i64 - first_gdi as i64;
+                    let user_delta = last_user as i64 - first_user as i64;
+                    checks.record(
+                        "gui-resources-stable",
+                        cycles_ok && gdi_delta <= 4 && user_delta <= 4,
+                        format!(
+                            "gdi {first_gdi}->{last_gdi} ({gdi_delta:+}) user {first_user}->{last_user} ({user_delta:+}) cycles={}",
+                            samples.len()
+                        ),
+                    );
+                    let before = samples[2].1;
+                    let after = samples[9].1;
+                    let growth = after as i64 - before as i64;
+                    let limit = 4 * 1024 * 1024;
+                    checks.record(
+                        "working-set-stable",
+                        growth <= limit,
+                        format!(
+                            "working_set {} KiB after cycle 3, {} KiB after cycle 10 ({:+} KiB, limit {} KiB)",
+                            before / 1024,
+                            after / 1024,
+                            growth / 1024,
+                            limit / 1024
+                        ),
+                    );
+                } else {
+                    checks.fail(
+                        "gui-resources-stable",
+                        format!("only {} of 10 cycles completed", samples.len()),
+                    );
+                    checks.fail(
+                        "working-set-stable",
+                        format!("only {} of 10 cycles completed", samples.len()),
+                    );
+                }
+
+                // Hidden and idle: the process must be asleep, not polling.
+                if is_visible(overlay) {
+                    let before = count_occurrences(&log_path, "state visible=0");
+                    send_hotkey(hotkeys::SHOW_HIDE_VK);
+                    poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                        (count_occurrences(&log_path, "state visible=0") > before
+                            && !is_visible(overlay))
+                        .then_some(())
+                    });
+                }
+                let start = processor_time(handle);
+                std::thread::sleep(Duration::from_secs(3));
+                let end = processor_time(handle);
+                let spent = end.saturating_sub(start);
+                checks.record(
+                    "idle-cpu-negligible",
+                    spent < 50,
+                    format!("processor time grew {spent} ms over 3 s hidden"),
+                );
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+
+        // 15. Exit unregisters the shortcuts and stops the process.
         unsafe { PostMessageW(Some(overlay), WM_CLOSE, WPARAM(0), LPARAM(0))? };
         let exited = overlay_child.wait_exit(Duration::from_secs(5));
         checks.record(
@@ -974,7 +1203,7 @@ mod real {
             "overlay logged its final state",
         );
 
-        // 13. The stored row records the monitor DPI the session trained on, so
+        // 16. The stored row records the monitor DPI the session trained on, so
         //     two sessions trained at different scaling are distinguishable
         //     after the fact.
         let database = data_dir.join("sessions.db");
@@ -1032,6 +1261,23 @@ mod real {
         // A point in the corner of the work area: any target keeps at least its
         // radius from the edges, so this always records a miss.
         let corner = (work_area.left + 2, work_area.top + 2);
+
+        // 0. The panic test message is inert unless the child was started with
+        //    `AIM_ANYWHERE_ALLOW_PANIC_TEST=1`, which this run does not do.
+        let panics = count_occurrences(&log_path, "wnd_proc_panic");
+        let posted = post_panic_test(overlay);
+        pump_loop(Duration::from_millis(400));
+        checks.record(
+            "panic-hook-inert-when-unset",
+            posted != 0
+                && count_occurrences(&log_path, "wnd_proc_panic") == panics
+                && unsafe { IsWindow(Some(overlay)).as_bool() },
+            format!(
+                "message_id={posted} panic_lines={} window_alive={}",
+                count_occurrences(&log_path, "wnd_proc_panic"),
+                unsafe { IsWindow(Some(overlay)).as_bool() }
+            ),
+        );
 
         // 1. Show through the menu.
         let starts = count_occurrences(&log_path, "session_start");
@@ -1728,11 +1974,32 @@ mod real {
             Self::spawn_with_args(program.to_string_lossy().as_ref(), &[], log, data_dir)
         }
 
+        /// Spawn with the panic test hook enabled. Only the run that posts the
+        /// test message asks for it; every other run starts without it, which is
+        /// how the probe shows the message is inert by default.
+        fn spawn_allowing_panic(
+            program: &Path,
+            log: &Path,
+            data_dir: Option<&Path>,
+        ) -> AnyResult<Self> {
+            Self::spawn_with_args_env(program.to_string_lossy().as_ref(), &[], log, data_dir, true)
+        }
+
         fn spawn_with_args(
             program: &str,
             arguments: &[String],
             log: &Path,
             data_dir: Option<&Path>,
+        ) -> AnyResult<Self> {
+            Self::spawn_with_args_env(program, arguments, log, data_dir, false)
+        }
+
+        fn spawn_with_args_env(
+            program: &str,
+            arguments: &[String],
+            log: &Path,
+            data_dir: Option<&Path>,
+            allow_panic: bool,
         ) -> AnyResult<Self> {
             // Capture stderr so a child that cannot even open its log leaves a
             // trace (a GUI binary has no console of its own).
@@ -1749,6 +2016,9 @@ mod real {
             // The probe is headless by nature: never let a child open a message
             // box that nobody would dismiss.
             command.env("AIM_ANYWHERE_HEADLESS", "1");
+            if allow_panic {
+                command.env("AIM_ANYWHERE_ALLOW_PANIC_TEST", "1");
+            }
             // Keep the run's settings and scores out of the real profile.
             if let Some(directory) = data_dir {
                 command.env(aim_anywhere::paths::DATA_DIR_ENV, directory);
@@ -1760,6 +2030,10 @@ mod real {
                 .spawn()
                 .map_err(|error| format!("cannot start {program}: {error}"))?;
             Ok(Self { child: Some(child) })
+        }
+
+        fn pid(&self) -> Option<u32> {
+            self.child.as_ref().map(Child::id)
         }
 
         fn wait_exit(&mut self, timeout: Duration) -> Option<i32> {
@@ -1852,6 +2126,64 @@ mod real {
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id), LPARAM(0));
         }
+    }
+
+    /// Post the private message the overlay panics on. It only has an effect
+    /// when the child was started with `AIM_ANYWHERE_ALLOW_PANIC_TEST=1`.
+    fn post_panic_test(hwnd: HWND) -> i32 {
+        let id = unsafe { RegisterWindowMessageW(w!("aim-anywhere.panic-test")) };
+        if id != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), id, WPARAM(0), LPARAM(0));
+            }
+        }
+        id as i32
+    }
+
+    /// Open the overlay process with the rights the resource counters need.
+    fn process_handle(pid: u32) -> Option<HANDLE> {
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }
+    }
+
+    /// GDI and USER object counts for a process.
+    fn gui_resources(handle: HANDLE) -> (u32, u32) {
+        unsafe {
+            (
+                GetGuiResources(handle, GR_GDIOBJECTS),
+                GetGuiResources(handle, GR_USEROBJECTS),
+            )
+        }
+    }
+
+    /// Current working set in bytes, or `0` when it cannot be read.
+    fn working_set(handle: HANDLE) -> usize {
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let read = unsafe { GetProcessMemoryInfo(handle, &mut counters, size) };
+        if read.is_ok() {
+            counters.WorkingSetSize
+        } else {
+            0
+        }
+    }
+
+    fn filetime_ticks(time: FILETIME) -> u64 {
+        ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
+    }
+
+    /// Processor time in milliseconds: kernel plus user, as `GetProcessTimes`
+    /// reports it in 100 ns ticks.
+    fn processor_time(handle: HANDLE) -> u64 {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let read =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if read.is_err() {
+            return 0;
+        }
+        (filetime_ticks(kernel) + filetime_ticks(user)) / 10_000
     }
 
     fn window_ex_style(hwnd: HWND) -> isize {

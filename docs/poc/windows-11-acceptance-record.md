@@ -548,6 +548,79 @@ it.
 - Orientation changes (rotating a portrait monitor) and per-monitor scaling
   changes are covered by the same code path but not by a recorded run.
 
+## Runtime resilience: containment, budgets and boundaries
+
+### What changed
+
+- A failure inside either window procedure (overlay and tray) is caught where it
+  happens: the session ends with `reason=panic`, the overlay window stays alive,
+  the surface is cleared, and the shortcuts keep working. Panic location and
+  message reach the log through `wnd_proc_panic location=… message=…`.
+- The state lock is no longer treated as fatal when it is poisoned. Every access
+  recovers the value instead of silently doing nothing, which is what the old
+  `if let Ok(app) = app.lock()` pattern did after any panic: the application
+  stayed alive but became mute.
+- The foreground listener is now kept and released. If `SetWinEventHook` fails,
+  the application says so (message box naming both shortcuts) and keeps running
+  instead of silently losing auto-pause.
+- The event log rotates on its own write path at 1 MiB instead of only being
+  emptied at startup, so a resident process cannot grow the file past the budget
+  and a busy session is never truncated mid-run.
+- Input boundaries are covered: the last pixel inside the work area is counted
+  once, and a point one pixel outside it is not the overlay's.
+- Resource budgets are checked rather than assumed: ten show/hide cycles, then
+  an idle sample.
+
+### Automated evidence
+
+`poc-verify.exe` now reports 76 checks, all passing in one debug run
+(`probe summary passed=76 failed=0`) and one release run (same result).
+
+| Check | Debug | Release |
+| --- | --- | --- |
+| `click-on-work-area-edge-counted-once` | `edge=(3639, 1245) lines=1 (was 0)` | same |
+| `click-outside-work-area-not-ours` | `WindowFromPoint(3640, -526)=983286 overlay=1901740` | same, `overlay=2295056` |
+| `panic-contained-keeps-running` | `panic_lines=1 window_alive=true`, `wnd_proc_panic location=src/win/overlay.rs:855:9` | same |
+| `panic-contained-ends-session` | `session_end=reason=panic paint_cleared=true shortcut_after_panic=true` | same |
+| `panic-hook-inert-when-unset` | `message_id=49758 panic_lines=0 window_alive=true` | same |
+| `gui-resources-stable` | `gdi 10->10 (+0) user 5->5 (+0) cycles=10` | `gdi 6->6 (+0) user 5->5 (+0)` |
+| `working-set-stable` | `65208 -> 65384 KiB (+176 KiB)` over cycles 3-10 | `59744 -> 59756 KiB (+12 KiB)` |
+| `idle-cpu-negligible` | `processor time grew 0 ms over 3 s hidden` | same |
+
+The containment check is deliberately hostile: the test message panics while the
+state lock is held, so the pass also proves the poisoned-lock recovery works. The
+following shortcut press is the evidence - a mute application would swallow it.
+
+Log rotation was also observed on the real machine, because a unit test alone
+would not show the Windows file-sharing behaviour. A 1,200,000-byte log was put
+in place, the overlay started with `AIM_ANYWHERE_POC_LOG` pointing at it: the file
+became `rot.log.old` (1,200,000 bytes, unchanged) and a fresh `rot.log` began with
+`t=1 start pid=…`. The in-run rotation is covered by `cargo test log`, which runs
+in the Linux CI job because the writer is platform-neutral.
+
+### Defect found during this phase
+
+None in the shipped behaviour, but one design assumption was wrong in a way worth
+recording. The log writer was moved from `src/win/log.rs` to `src/log.rs` during
+this phase: the rotation rules are pure file handling, and leaving them under
+`cfg(windows)` would have meant the four rotation tests never ran in CI (the
+logic job is Linux). The module boundary, not the logic, was the defect.
+
+### Not covered
+
+- Only ten cycles were measured. A leak that shows up after hundreds of
+  show/hide cycles would not be caught by this probe; the manual checklist gained
+  an hour-long residency step for that.
+- `foreground_watch_failed` was not reproduced: the hook installs on this
+  machine. The degraded path (message box plus continued running) is exercised by
+  unit test only (`the_degraded_watch_notice_names_both_shortcuts`).
+- The panic test uses a private window message, not a real fault in a real code
+  path. It proves the guard boundary works; it does not prove that every failure
+  mode lands inside it (an abort in a graphics driver, for example, cannot be
+  caught).
+- Processor-time sampling comes from `GetProcessTimes` on a hidden overlay; a
+  timer or a polling loop that only fires while visible would not be seen here.
+
 ## Known limitations observed
 
 - Packaged Store applications (Notepad on Windows 11) do not expose their window
@@ -575,8 +648,8 @@ it.
 
 ## Verdict
 
-Go for the Classic training phase, the sensitivity projection and display
-adaptation (all implemented; see the sections above). The named browser (Chrome) and editor (Zed)
+Go for the Classic training phase, the sensitivity projection, display
+adaptation and the resident runtime (all implemented; see the sections above). The named browser (Chrome) and editor (Zed)
 confirmation is recorded above: the overlay appears above both, takes no focus,
 and keeps their focused child window focused across hide and show. The behaviour the
 product depends on — a transparent, topmost, non-activating overlay whose

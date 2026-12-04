@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT,
@@ -38,16 +38,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ULW_ALPHA,
-    WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::display::{self, Monitor};
 use crate::geometry::{Circle, Rect};
+use crate::hotkeys::{PAUSE_DESCRIPTION, PAUSE_VK, SHOW_HIDE_DESCRIPTION, SHOW_HIDE_VK};
 use crate::hud;
 use crate::mode::Mode;
 use crate::paths;
@@ -87,6 +88,11 @@ const BACKDROP_BLUR_RADIUS: i32 = 10;
 const BACKDROP_BLUR_PASSES: usize = 3;
 
 const EVENT_MIN_FOREGROUND: u32 = 0x0003;
+
+/// Name of the private message that the probe posts to raise a real panic
+/// inside the window procedure. Registered by name so the id does not collide
+/// with a system message and no other process can guess it.
+const PANIC_TEST_MESSAGE_NAME: PCWSTR = w!("aim-anywhere.panic-test");
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -197,6 +203,13 @@ const INSTANCE_MUTEX: PCWSTR = w!("Local\\aim-anywhere.single-instance");
 /// it to say where the exit came from.
 static EXIT_FROM_TRAY: AtomicBool = AtomicBool::new(false);
 
+/// The installed foreground watch, kept so it can be released at exit. Held as
+/// a raw pointer value, `0` for none, because `HWINEVENTHOOK` is not `Send`.
+static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+/// Id of [`PANIC_TEST_MESSAGE_NAME`] once `run` has registered it, `0` before.
+static PANIC_TEST_MESSAGE: AtomicU32 = AtomicU32::new(0);
+
 /// Run the overlay until the process is asked to quit.
 pub fn run() -> AnyResult<()> {
     // Claim the instance before touching the log: a second launch must leave
@@ -233,6 +246,7 @@ pub fn run() -> AnyResult<()> {
     let instance = HINSTANCE(instance.0);
 
     register_window_class(instance)?;
+    register_panic_test_message(&mut log);
 
     let monitors = sys::monitors()?;
     for monitor in &monitors {
@@ -312,7 +326,7 @@ pub fn run() -> AnyResult<()> {
 
     {
         let app = APP.get().expect("overlay state initialised above");
-        let mut app = app.lock().map_err(|_| "overlay state is poisoned")?;
+        let mut app = crate::resilience::lock_recovering_poison(app);
         // The overlay starts hidden; render one all-transparent frame so the
         // layered surface is valid before the first show.
         app.render()?;
@@ -422,12 +436,58 @@ pub fn report_fatal(error: &dyn std::error::Error) {
 
 fn install_panic_hook(log_path: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
+        // `catch_unwind` only hands back the payload, so the location has to be
+        // remembered here for the containment report to name it.
+        crate::resilience::note_panic_location(info.location());
         let message = format!("panic: {info}");
         eprintln!("{message}");
         if let Ok(mut log) = EventLog::open_append(&log_path) {
             log.event(&message);
         }
     }));
+}
+
+/// The id of the panic test message, `0` when it was never registered.
+fn panic_test_message() -> u32 {
+    PANIC_TEST_MESSAGE.load(Ordering::Relaxed)
+}
+
+/// Register the private panic test message. Inert unless the environment
+/// variable is set, so a normal run has no way to trigger it.
+fn register_panic_test_message(log: &mut EventLog) {
+    let id = unsafe { RegisterWindowMessageW(PANIC_TEST_MESSAGE_NAME) };
+    PANIC_TEST_MESSAGE.store(id, Ordering::Relaxed);
+    if crate::resilience::panic_test_enabled() {
+        log.event(&format!("panic_test_hook enabled=1 message_id={id}"));
+    }
+}
+
+/// Report a contained failure and repair what it may have left behind.
+///
+/// Runs after the unwind, so the state lock is free again (and poisoned, which
+/// the resilience helpers recover). The session is ended and the overlay hidden:
+/// a half-updated geometry must neither stay on screen nor be stored as if the
+/// session had finished normally.
+pub(crate) fn report_proc_panic(procedure: &str, info: &crate::resilience::PanicInfo) {
+    log_event(&format!("{procedure}_panic {}", info.fields()));
+    // This runs inside the window procedure that just proved it can panic, so a
+    // second failure while repairing must not escape either.
+    let repaired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(repair_after_panic));
+    if repaired.is_err() {
+        log_event(&format!("{procedure}_panic_repair_failed"));
+    }
+}
+
+fn repair_after_panic() {
+    let Some(app) = APP.get() else { return };
+    crate::resilience::with_lock(app, |app| {
+        let now = app.now_ms();
+        app.end_session(now, "panic")
+    });
+    // Always repaint: even a session that had already ended may be showing the
+    // frame from before the failure, and a stale capturing frame would lie
+    // about what the overlay is doing.
+    sync_window();
 }
 
 /// `None` when another instance already owns the name. The handle is kept open
@@ -446,15 +506,13 @@ fn claim_single_instance() -> AnyResult<Option<HANDLE>> {
 /// Append a line to the event log from outside the state lock.
 pub fn log_event(message: &str) {
     let Some(app) = APP.get() else { return };
-    if let Ok(mut app) = app.lock() {
-        app.log.event(message);
-    }
+    crate::resilience::with_lock(app, |app| app.log.event(message));
 }
 
 /// Snapshot the state the tray menu shows, so the menu never holds the lock.
 pub fn menu_state() -> Option<MenuState> {
     let app = APP.get()?;
-    let app = app.lock().ok()?;
+    let app = crate::resilience::lock_recovering_poison(app);
     Some(MenuState {
         visible: app.visible(),
         paused: app.paused(),
@@ -571,7 +629,6 @@ fn hotkey_modifiers() -> HOT_KEY_MODIFIERS {
 }
 
 fn register_hotkeys(hwnd: HWND) -> AnyResult<()> {
-    use crate::hotkeys::{PAUSE_DESCRIPTION, PAUSE_VK, SHOW_HIDE_DESCRIPTION, SHOW_HIDE_VK};
     let modifiers = hotkey_modifiers();
     unsafe {
         if let Err(error) = RegisterHotKey(Some(hwnd), HOTKEY_SHOW_HIDE, modifiers, SHOW_HIDE_VK) {
@@ -594,17 +651,22 @@ fn register_hotkeys(hwnd: HWND) -> AnyResult<()> {
         }
     }
     if let Some(app) = APP.get() {
-        if let Ok(mut app) = app.lock() {
+        crate::resilience::with_lock(app, |app| {
             app.log.event(&format!(
                 "hotkeys_registered show_hide={SHOW_HIDE_DESCRIPTION} pause={PAUSE_DESCRIPTION}"
             ));
-        }
+        });
     }
     Ok(())
 }
 
 /// Pause a running session as soon as another application takes the
 /// foreground, so an Alt-Tab never leaves the overlay eating clicks.
+///
+/// Losing this watch silently would be the worst outcome: the overlay keeps
+/// eating clicks with nothing telling the user that the protection is gone. So
+/// a failure is both logged and said out loud, and the rest of the application
+/// keeps working — the shortcuts and the tray still stop the trainer.
 fn watch_foreground() {
     let hook = unsafe {
         SetWinEventHook(
@@ -618,15 +680,37 @@ fn watch_foreground() {
         )
     };
     let installed = !hook.is_invalid();
+    if installed {
+        FOREGROUND_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+    }
     if let Some(app) = APP.get() {
-        if let Ok(mut app) = app.lock() {
+        crate::resilience::with_lock(app, |app| {
             app.log.event(if installed {
                 "foreground_watch_installed"
             } else {
                 "foreground_watch_failed"
             });
-        }
+        });
     }
+    if !installed {
+        notify_user(&crate::resilience::foreground_watch_notice(
+            SHOW_HIDE_DESCRIPTION,
+            PAUSE_DESCRIPTION,
+        ));
+    }
+}
+
+/// Release the foreground watch. Returns whether there was one to release, so
+/// the caller can log the fact once rather than on every exit path.
+fn release_foreground_watch() -> bool {
+    let raw = FOREGROUND_HOOK.swap(0, Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut c_void));
+    }
+    true
 }
 
 unsafe extern "system" fn foreground_changed(
@@ -641,7 +725,7 @@ unsafe extern "system" fn foreground_changed(
     let Some(app) = APP.get() else { return };
     // Outside the window procedure: the hook is delivered through this thread's
     // message queue, so no lock is held when it runs.
-    let Ok(mut app) = app.lock() else { return };
+    let mut app = crate::resilience::lock_recovering_poison(app);
     if !app.capturing() {
         return;
     }
@@ -660,7 +744,7 @@ unsafe extern "system" fn foreground_changed(
 /// surfaces and moves the window.
 fn handle_display_change(reason: &str) {
     let Some(app) = APP.get() else { return };
-    let Ok(mut app) = app.lock() else { return };
+    let mut app = crate::resilience::lock_recovering_poison(app);
     // Logged before anything can fail: this is the only proof the message
     // reached us at all, which matters when nothing needed to change.
     let current = app.monitor.device.clone();
@@ -723,10 +807,14 @@ fn run_message_loop() -> AnyResult<()> {
 }
 
 fn finalize() {
+    // Harmless when `WM_DESTROY` already released the watch: the slot is empty
+    // and nothing is logged twice.
+    release_foreground_watch();
     if let Some(app) = APP.get() {
-        if let Ok(mut app) = app.lock() {
+        {
+            let mut app = crate::resilience::lock_recovering_poison(app);
             let now = app.now_ms();
-            let ended = app.end_session(now);
+            let ended = app.end_session(now, "exit");
             let visible = app.visible() as u8;
             let paused = app.paused() as u8;
             let (hits, misses) = (app.session.hits(), app.session.misses());
@@ -743,7 +831,29 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A panic that unwinds out of an `extern "system"` function aborts the
+    // process, so the whole body runs behind the containment guard. The guard
+    // covers the unlocked preamble too, which is exactly where a re-entrant
+    // window operation can fail.
+    crate::resilience::guarded(
+        |info| report_proc_panic("wnd_proc", info),
+        || unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        || unsafe { handle_message(hwnd, message, wparam, lparam) },
+    )
+}
+
+/// The message handling itself, kept apart so the guard above wraps every path.
+unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let fallback = || unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+
+    if message != 0 && message == panic_test_message() && crate::resilience::panic_test_enabled() {
+        // Only reachable with `AIM_ANYWHERE_ALLOW_PANIC_TEST=1`: this is how the
+        // probe proves that a failure inside the window procedure is contained
+        // instead of aborting the process. The state lock is taken first, so the
+        // test also covers the aftermath of a panic that poisons it.
+        let _guard = APP.get().map(crate::resilience::lock_recovering_poison);
+        panic!("panic test requested by AIM_ANYWHERE_ALLOW_PANIC_TEST");
+    }
 
     if message == WM_CLOSE {
         // Teardown must not need the state lock: `DestroyWindow` sends
@@ -767,13 +877,17 @@ unsafe extern "system" fn wnd_proc(
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE);
         }
         let removed = tray::remove();
+        let unwatched = release_foreground_watch();
         if let Some(app) = APP.get() {
-            if let Ok(mut app) = app.lock() {
+            crate::resilience::with_lock(app, |app| {
                 app.log.event(&format!(
-                    "hotkeys_unregistered tray_removed={}",
-                    removed as u8
+                    "hotkeys_unregistered tray_removed={} foreground_watch_removed={}",
+                    removed as u8, unwatched as u8
                 ));
-            }
+                if unwatched {
+                    app.log.event("foreground_watch_removed");
+                }
+            });
         }
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
@@ -856,9 +970,9 @@ unsafe extern "system" fn wnd_proc(
 /// window is destroyed so the order is always session, then resources.
 fn finish_training(reason: &str) {
     let Some(app) = APP.get() else { return };
-    let Ok(mut app) = app.lock() else { return };
+    let mut app = crate::resilience::lock_recovering_poison(app);
     let now = app.now_ms();
-    let ended = app.end_session(now);
+    let ended = app.end_session(now, reason);
     app.log
         .event(&format!("exit reason={reason} session_ended={ended}"));
 }
@@ -895,9 +1009,7 @@ pub fn handle_command(source: &str, command: Command) {
         Command::ToggleShow | Command::TogglePause | Command::ToggleBlur => {}
     }
     let Some(app) = APP.get() else { return };
-    if let Ok(mut app) = app.lock() {
-        apply(&mut app, command);
-    }
+    crate::resilience::with_lock(app, |app| apply(app, command));
     sync_window();
 }
 
@@ -906,7 +1018,7 @@ fn apply(app: &mut App, command: Command) {
     match command {
         Command::ToggleShow => {
             if app.visible() {
-                app.end_session(now);
+                app.end_session(now, "hide");
             } else {
                 // Which monitor to occupy is decided while showing, because
                 // that is when the user's foreground window matters. A failure
@@ -977,9 +1089,7 @@ fn apply(app: &mut App, command: Command) {
 fn request_exit() {
     EXIT_FROM_TRAY.store(true, Ordering::SeqCst);
     let Some(app) = APP.get() else { return };
-    let Ok(app) = app.lock() else { return };
-    let hwnd = app.hwnd;
-    drop(app);
+    let hwnd = crate::resilience::with_lock(app, |app| app.hwnd);
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
@@ -1079,7 +1189,7 @@ impl App {
 
         let outcome = if scale_changed {
             if let Some(result) = self.session.hide(now_ms) {
-                self.record(&result);
+                self.record(&result, "retarget");
             }
             self.session = Session::new(Mode::classic(), new_effective, monitor.work_area, seed());
             if was_visible {
@@ -1161,7 +1271,7 @@ impl App {
     fn start_session(&mut self, now_ms: u64) {
         let ended = self.session.show(now_ms);
         if let Some(result) = ended {
-            self.record(&result);
+            self.record(&result, "hide");
         }
         self.started_at_ms = unix_ms();
         self.backdrop = None;
@@ -1187,16 +1297,16 @@ impl App {
         self.log_target();
     }
 
-    fn end_session(&mut self, now_ms: u64) -> bool {
+    fn end_session(&mut self, now_ms: u64, reason: &str) -> bool {
         let Some(result) = self.session.hide(now_ms) else {
             return false;
         };
-        self.record(&result);
+        self.record(&result, reason);
         self.backdrop = None;
         true
     }
 
-    fn record(&mut self, result: &crate::session::SessionResult) {
+    fn record(&mut self, result: &crate::session::SessionResult, reason: &str) {
         let record = SessionRecord {
             result: *result,
             started_at_ms: self.started_at_ms,
@@ -1218,7 +1328,7 @@ impl App {
             },
         };
         self.log.event(&format!(
-            "session_end mode={} hits={} misses={} accuracy={accuracy} duration_ms={} dpi={} stored={stored}",
+            "session_end mode={} hits={} misses={} accuracy={accuracy} duration_ms={} dpi={} reason={reason} stored={stored}",
             result.mode,
             result.hits,
             result.misses,
@@ -1484,7 +1594,7 @@ fn unix_ms() -> u64 {
 /// a layered window only shows what was last passed to `UpdateLayeredWindow`.
 fn sync_window() {
     let Some(app) = APP.get() else { return };
-    let Ok(mut app) = app.lock() else { return };
+    let mut app = crate::resilience::lock_recovering_poison(app);
     let visible = app.visible();
     // Always re-render: a hidden frame must be cleared, otherwise the stale
     // picture reappears for one frame the next time the window is shown.

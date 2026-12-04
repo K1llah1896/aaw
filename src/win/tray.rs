@@ -248,6 +248,16 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Same containment as the overlay procedure: a panic here would abort the
+    // resident process, and the tray is one of the two ways out of it.
+    crate::resilience::guarded(
+        |info| overlay::report_proc_panic("tray_proc", info),
+        || unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        || unsafe { handle_message(hwnd, message, wparam, lparam) },
+    )
+}
+
+unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let fallback = || unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
 
     // Explorer restarted: every notification icon is gone and must be re-added.

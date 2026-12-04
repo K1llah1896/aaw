@@ -28,6 +28,12 @@ and feels.
 2. Start `aim-anywhere.exe` (from a terminal or by double-clicking it).
 3. Confirm the command returns immediately, no console window stays open, no
    overlay appears, and a notification-area icon is present.
+4. Open `%LOCALAPPDATA%\aim-anywhere\aim-anywhere.log` and confirm it contains
+   `foreground_watch_installed`. If it contains `foreground_watch_failed` instead,
+   a message box also said so: training still works, but switching applications
+   will no longer pause the session, so pause with `Ctrl+Alt+Shift+P` yourself
+   before working elsewhere. Record the line and the error text; do not treat the
+   run as blocked.
 
 Expected: the process runs in the background, the overlay is invisible, and
 nothing appears in the taskbar or Alt-Tab.
@@ -215,7 +221,31 @@ on a stale geometry.
 
 Result: pass / fail. Notes:
 
-## 13. Known exclusions (do not record as failures)
+## 13. Resident for a long run
+
+1. Note the overlay's processor time and working set now (Task Manager, Details
+   tab, add `CPU time` and `Working set (memory)` columns).
+2. Leave the overlay hidden and idle for an hour with the application you use
+   daily running in front of it. Do not touch it during that hour.
+3. Read the numbers again: processor time should be unchanged or lower than one
+   second, and the working set should not have grown by more than a few MiB.
+4. Show the overlay and train for a minute: no target may be drawn in a stale
+   place, the HUD must count, and the log must still be appending.
+5. If the log stays past 1 MiB during that hour, confirm it rotated:
+   `aim-anywhere.log` restarted with a `log_rotated bytes=… limit=…` line and
+   `aim-anywhere.log.old` holds the lines from before the rotation. Note that the
+   `.old` file is replaced by the next rotation, not appended to.
+6. Restart the application and confirm the log still has the previous lines (up
+   to the budget), i.e. the restart rotation did not lose a run on a file under
+   the budget.
+
+Expected: an idle resident overlay is asleep (not polling), its object counts and
+working set are flat, and the log stays within its budget without gaps at the
+rotation point.
+
+Result: pass / fail. Notes:
+
+## 14. Known exclusions (do not record as failures)
 
 - exclusive-fullscreen games: not supported in this phase;
 - UAC secure desktop, lock screen, and login screen: not supported;
@@ -227,7 +257,7 @@ Result: pass / fail. Notes:
 - monitors with mixed orientation (portrait) are covered by the work-area rules
   rather than by a dedicated checklist step.
 
-## 14. Verdict
+## 15. Verdict
 
 - Scenarios passed:
 - Scenarios failed or blocked:

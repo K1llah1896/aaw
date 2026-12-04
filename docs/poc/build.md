@@ -150,9 +150,23 @@ nothing is attached but still reaches a debugger or a redirected shell.
 `AIM_ANYWHERE_POC_LOG` wins over the profile directory, which is how
 `poc-verify` points both processes at one file.
 
-The file is emptied once at startup when it is larger than 1 MiB. The check
-happens only on the startup path, so a long-running installation cannot grow
-without bound and a busy session can never be truncated mid-run.
+The file is budgeted at 1 MiB. Two things keep it there without ever losing a
+line mid-run:
+
+- At startup, a previous log that is already past the budget is moved aside to
+  `aim-anywhere.log.old` instead of being emptied, so the run that filled it
+  stays available for diagnosis. The next startup replaces that `.old` file.
+- While running, the writer rotates in place: the line that would cross the
+  budget closes the file, moves it to `aim-anywhere.log.old`, reopens an empty
+  one, and writes `log_rotated bytes=… limit=…` followed by the line that
+  triggered it. If the move fails (another program holding the file, a
+  read-only folder, a directory in the way), the writer keeps appending to the
+  current file and records `log_rotate_failed error=…` once: a file over budget
+  is better than diagnostics that disappear.
+
+Rotation is covered by `cargo test log` (four tests: the rotation itself, a
+stale `.old` being replaced, an oversized previous log on startup, and a failed
+rotation that keeps writing).
 
 Useful lines:
 
@@ -181,10 +195,30 @@ Useful lines:
 | `paint_state … nonzero_pixels=… hud_hash=… hud_sens_hash=…` | the layered surface actually holds pixels; the two hashes cover the hit/accuracy lines and the cm/360° line separately |
 | `backdrop_captured … elapsed_ms=…` | the desktop snapshot behind the targets was taken and blurred |
 | `settings_written blur=… path=…` | the tray toggle changed the stored preference |
-| `session_end mode=… hits=… misses=… dpi=… stored=…` | a session ended, on which monitor DPI, and whether it reached the database |
+| `session_end mode=… hits=… misses=… dpi=… reason=hide\|pause\|retarget\|panic\|exit stored=…` | a session ended, why, on which monitor DPI, and whether it reached the database |
 | `exit reason=close\|tray session_ended=…` | shutdown path |
+| `foreground_watch_installed` | the foreground-change listener is active, so switching applications pauses the session |
+| `foreground_watch_failed error=…` | the listener could not be installed; the overlay keeps running but no longer pauses by itself (see below) |
+| `foreground_watch_removed` | the listener was released on exit |
+| `wnd_proc_panic location=… message=…` / `tray_proc_panic location=… message=…` | a panic was caught inside a window procedure: the session ends with `reason=panic`, the window stays alive and the shortcuts keep working |
+| `wnd_proc_panic_repair_failed` | the clean-up after that panic also failed; the process is still alive |
+| `panic_test_hook enabled=1 message_id=…` | `AIM_ANYWHERE_ALLOW_PANIC_TEST=1` armed the test message (probe only) |
+| `log_rotated bytes=… limit=…` | the log moved to `aim-anywhere.log.old` and continued in a fresh file |
+| `log_rotate_failed error=…` | the move failed; the writer kept appending to the current file |
 | `hotkeys_unregistered tray_removed=…` | shortcuts and icon released |
 | `process_exit …` | normal shutdown |
+
+### When the foreground listener fails
+
+`foreground_watch_failed` means `SetWinEventHook` refused to install the
+listener that pauses a session when you switch to another application. The
+overlay does not exit: training still works, and the failure is reported in a
+message box naming both shortcuts. The consequence is that switching away no
+longer pauses by itself, so a click in another application is counted as a
+miss. In that run, pause with `Ctrl+Alt+Shift+P` or hide the overlay with
+`Ctrl+Alt+Shift+A` before you work elsewhere. Include the line in any bug
+report: the usual causes are an exhausted hook quota in the session (another
+program installing thousands of hooks) and a locked-down desktop.
 
 ### Headless mode
 
@@ -192,6 +226,12 @@ Useful lines:
 under the probe, which has no one to dismiss them). It does not change
 behaviour, only reporting: a startup failure that would have shown a dialog is
 written to stderr instead.
+
+`AIM_ANYWHERE_ALLOW_PANIC_TEST=1` arms the private message `aim-anywhere.panic-test`,
+which makes the window procedure panic on purpose (with the state lock held) so
+the probe can prove that a failure is contained instead of aborting the process.
+Without the variable the message is ignored; nothing in the application ever
+posts it.
 
 ## Running the automated probe
 
@@ -202,7 +242,7 @@ target\release\poc-verify.exe --log C:\Users\<you>\AppData\Local\Temp\poc-probe.
 The probe creates an ordinary top-level window, makes it foreground, starts the
 overlay, drives it through the shortcuts, and checks visibility, focus, pointer
 routing, session metrics, the backdrop, the tray and both exit paths. It exits
-`0` only when every check passes (currently 68).
+`0` only when every check passes (currently 76).
 
 When the machine has a second monitor, the probe adds four more checks: it
 moves its own window onto the secondary monitor, makes it foreground, shows the
@@ -244,6 +284,22 @@ Options:
   own instead of the built-in window. Note that packaged Store applications
   (Notepad on Windows 11, for example) hand their window to another process, so
   the probe cannot attribute it to the program it started.
+
+Three groups of checks are about the resident run rather than about a session:
+
+- Input boundaries: a click on the last pixel inside the work area is counted
+  exactly once, and `WindowFromPoint` one pixel outside it does not answer with
+  the overlay.
+- A contained failure: the probe posts the guarded test message, then asserts the
+  process is still alive, the session ended with `reason=panic`, the surface was
+  cleared, and a shortcut still shows the overlay (the state lock was poisoned by
+  that panic, so this is also a poison-recovery check). A second run without
+  `AIM_ANYWHERE_ALLOW_PANIC_TEST` posts the same message and asserts nothing
+  happens.
+- Resource budgets: ten show/hide cycles must not grow GDI or USER object counts
+  by more than four each, the working set after cycle 10 must stay within 4 MiB
+  of cycle 3, and the processor time of a hidden, idle overlay must grow by less
+  than 50 ms over three seconds.
 
 The probe never moves the mouse and never injects input: routing is checked
 with `WM_NCHITTEST` and `WindowFromPoint`, and interaction bookkeeping with a
