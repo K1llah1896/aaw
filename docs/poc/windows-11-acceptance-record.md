@@ -268,6 +268,94 @@ t=1718 session_end mode=classic hits=2 misses=1 accuracy=0.667 duration_ms=884 s
   cannot do per-pixel.
 - Mixed-DPI monitors remain unverified, as before.
 
+## Tray residency: no console, one instance, one exit path
+
+### What changed
+
+`aim-anywhere.exe` is now a GUI-subsystem binary: it returns the prompt
+immediately and keeps running, writes diagnostics to
+`%LOCALAPPDATA%\aim-anywhere\aim-anywhere.log`, shows a notification icon, and
+refuses to start twice. The tray menu and the two shortcuts feed one
+`enum Command`, and `WM_CLOSE` and the tray's Exit run the same shutdown: end and
+store the session in progress, unregister both shortcuts, remove the icon, then
+quit. The tray's blur toggle is also the first preference the application ever
+writes back.
+
+### Automated evidence
+
+`poc-verify.exe` now runs 58 checks and passes all of them, exit `0`
+(`probe summary passed=58 failed=0`), in 6.5-6.8 s of wall-clock time:
+
+```
+probe summary passed=58 failed=0
+```
+
+The nine checks added for this phase, with their recorded detail:
+
+| Check | Detail |
+| --- | --- |
+| `second-instance-exits` | `exit=Some(0) start_lines=1 (was 1)` |
+| `second-instance-keeps-shortcuts` | `Ctrl+Alt+Shift+A still owned: Hot key is already registered. (0x80070581)` |
+| `tray-window-created` | the `aim-anywhere-tray` window exists |
+| `tray-icon-installed` | `the shell accepted the notification icon` |
+| `tray-menu-actions-logged` | the tray item produced `command source=tray name=toggle_show` |
+| `tray-toggle-hides-overlay` | the same item hid the overlay again |
+| `tray-menu-resumes-training` | a third press re-showed it and started a new session |
+| `exit-finalizes-session` | `exit=Some(0) session_end_before_exit=true stored=true` |
+| `tray-icon-removed-on-exit` | `the exit path removed the notification icon` |
+
+Tray items are exercised by posting `WM_COMMAND` with the menu id to the tray
+window, which is what `TrackPopupMenu` posts for a click; the menu itself is not
+driven (see "Not covered").
+
+The backdrop is measurably there: sampling three screen points with
+`GetPixel` before and after the overlay starts capturing shows the desktop
+darkened behind the targets, roughly the `BACKDROP_DIM` factor:
+
+| Point | Before | While capturing |
+| --- | --- | --- |
+| (300, 900) | `r=11 g=11 b=11` | `r=9 g=9 b=9` |
+| (2200, 200) | `r=40 g=44 b=52` | `r=22 g=25 b=28` |
+| (1280, 1000) | `r=40 g=44 b=52` | `r=25 g=27 b=30` |
+
+### Defect found during this phase
+
+The box blur subtracted past the start of its accumulator buffer. Release builds
+wrapped the subtraction and produced plausible-looking colours, so the first
+`58/58` run was a false pass; debug builds panicked at
+`src/win/overlay.rs:1480: attempt to subtract with overflow` right after the
+first `paint_state` with `backdrop_pixels=0`, which killed the overlay and took
+nine later checks down with it. The blur now lives in `src/blur.rs` with a real
+prefix-sum (`accumulate` writes `position + 1`, `prefix_sums` sums the row, and
+`average` subtracts two sums of the same row) and five unit tests, including a
+uniform image that must survive unchanged and a 1-pixel image with radius 40.
+
+### Manual checks added to the checklist
+
+`docs/poc/visibility-focus-checklist.md` gains these items; they need a human,
+because the probe cannot see an icon in the notification area or an Explorer
+restart:
+
+- The tray icon is present after launch, with no window and no console.
+- All five menu items are present and do what they say.
+- Pause/Resume is greyed out while the overlay is hidden.
+- Toggling blur while capturing changes the screen immediately, survives a
+  restart, and leaves the rest of `config.json` alone.
+- After exiting from the tray, `Ctrl+Alt+Shift+A` can be claimed by another
+  program (proving the shortcuts were released).
+- Restarting Explorer (`taskkill /F /IM explorer.exe` then starting it again)
+  brings the icon back.
+
+### Not covered
+
+- No human has right-clicked the tray icon yet; the menu layout, the greyed
+  items and the checkmark are unobserved. The probe proves the handlers, not the
+  rendering.
+- The restart-Explorer path (`TaskbarCreated`) is implemented but unexercised
+  here; only the reinstall code path itself is reviewed.
+- The message box for a second instance was observed by the probe only in
+  headless mode (suppressed), not as a dialog a human dismisses.
+
 ## Known limitations observed
 
 - Packaged Store applications (Notepad on Windows 11) do not expose their window
@@ -279,11 +367,11 @@ t=1718 session_end mode=classic hits=2 misses=1 accuracy=0.667 duration_ms=884 s
 - The pause state dims the targets rather than hiding them, so the on-screen
   pixel count stays non-zero while paused. This is deliberate: the user should
   see where the targets were.
-- The shortcut does nothing at all when the process is not running. The PoC has
-  no tray icon, no autostart and no single-instance guard, so a shortcut press
-  after closing the PoC (or after any tool that kills stray instances) is silent
-  by construction. This was observed during acceptance and cost time to diagnose;
-  the tray-resident process is MVP scope, not PoC scope.
+- The shortcut still does nothing when the process is not running, and there is
+  no autostart yet. What changed is the diagnosability: the tray icon now shows
+  whether the process is up, and a second launch says "已在运行" instead of
+  returning silently. This was observed during acceptance and cost time to
+  diagnose before the tray existed.
 - An elevated foreground window suppresses the shortcut: UIPI blocks hotkeys
   registered by a non-elevated process while an elevated window has focus, and
   the press is swallowed without any notification. Verified as a Windows

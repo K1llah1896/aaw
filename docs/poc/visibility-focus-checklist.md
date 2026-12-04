@@ -1,8 +1,7 @@
 # Overlay visibility and focus checklist (Windows 11 x64)
 
-Use this checklist for every acceptance run of the overlay PoC. Fill in one copy
-per run; keep the finished copy as the evidence for
-`openspec/changes/windows-overlay-poc`.
+Use this checklist for every acceptance run of the overlay. Fill in one copy per
+run and fold the result into `docs/poc/windows-11-acceptance-record.md`.
 
 The automated probe (`poc-verify.exe`) covers most of these steps without a
 human. Run it first, then do this checklist with a real mouse and a real
@@ -25,10 +24,12 @@ and feels.
 ## 2. Start the overlay
 
 1. Start your application full-screen or maximised on the monitor under test.
-2. Start `aim-anywhere.exe` from a terminal.
-3. Confirm the terminal prints nothing and no window appears.
+2. Start `aim-anywhere.exe` (from a terminal or by double-clicking it).
+3. Confirm the command returns immediately, no console window stays open, no
+   overlay appears, and a notification-area icon is present.
 
-Expected: the overlay is invisible and does not appear in the taskbar or Alt-Tab.
+Expected: the process runs in the background, the overlay is invisible, and
+nothing appears in the taskbar or Alt-Tab.
 
 Result: pass / fail. Notes:
 
@@ -60,20 +61,18 @@ Result: pass / fail. Notes:
 
 1. Hover a target and click it.
 
-Expected: the click is consumed by the overlay (a later phase shows a hit
-counter; the PoC records it in `%TEMP%\aim-anywhere-poc.log` as `hit target=`),
-and the application below receives nothing.
+Expected: the click is consumed by the overlay, the hit counter in the corner
+goes up, and the application below receives nothing.
 
 Result: pass / fail. Notes:
 
-## 6. Click outside the targets reaches the application
+## 6. Click outside the targets counts as a miss and does not reach the application
 
-1. With the overlay visible, click the application's own content, buttons and
-   scroll areas, then drag to select text.
+1. With the overlay visible, click the application's own content, its buttons
+   and its scroll areas, then drag to select text.
 
-Expected: every click, drag and scroll outside the targets behaves exactly as
-if the overlay were not running; the log records `click_ignored` rather than a
-hit.
+Expected: nothing below reacts — while a session is capturing, the overlay owns
+the whole work area — and the miss counter goes up. The log records `miss`.
 
 Result: pass / fail. Notes:
 
@@ -99,18 +98,42 @@ Result: pass / fail. Notes:
 
 ## 9. Exit releases everything
 
-1. Close the overlay window from its own process (or `taskkill /F /IM
-   aim-anywhere.exe`).
-2. Confirm the log ends with `hotkeys_unregistered` and `process_exit`.
-3. Press `Ctrl+Alt+Shift+A` and `Ctrl+Alt+Shift+P` with the overlay closed.
-4. Start the overlay again.
+1. Right-click the tray icon and choose Exit.
+2. Confirm the icon disappears and the log ends with `session_end` (if a session
+   was running), `hotkeys_unregistered tray_removed=1` and `process_exit`.
+3. Press `Ctrl+Alt+Shift+A` and `Ctrl+Alt+Shift+P` with the overlay gone.
+4. Start another program and make it claim `Ctrl+Alt+Shift+A`.
+5. Start the overlay again, and repeat steps 1-2 once via Task Manager's "End
+   task" on the overlay window instead of the tray.
 
-Expected: the shortcuts do nothing while the overlay is not running, and the
-second start registers both shortcuts without a conflict.
+Expected: the shortcuts are free again immediately after exit, and both exit
+paths go through the same cleanup.
 
 Result: pass / fail. Notes:
 
-## 10. Known exclusions (do not record as failures)
+## 10. Tray and residency
+
+1. Right-click the tray icon with the overlay hidden: confirm all five items are
+   present and that Pause is greyed out.
+2. Show the overlay, open the menu again: confirm Pause is now enabled and the
+   blur item shows a checkmark.
+3. Choose Blur to clear it, then re-open the menu and confirm the checkmark is
+   gone and the backdrop disappears behind the targets immediately.
+4. Exit and restart; confirm the menu still shows blur off, and that
+   `config.json` still contains any hand-added keys you put there.
+5. Start `aim-anywhere.exe` a second time while the first runs: confirm a
+   message box says it is already running, the first instance keeps working, and
+   its shortcuts still respond after dismissing the box.
+6. Kill and restart Explorer (`taskkill /F /IM explorer.exe`, then
+   `start explorer.exe`): confirm the tray icon comes back.
+
+Expected: the menu reflects the current state every time it opens, the blur
+preference survives a restart, a second launch never disturbs the first, and the
+icon survives an Explorer restart.
+
+Result: pass / fail. Notes:
+
+## 11. Known exclusions (do not record as failures)
 
 - exclusive-fullscreen games: not supported in this phase;
 - UAC secure desktop, lock screen, and login screen: not supported;
@@ -118,7 +141,7 @@ Result: pass / fail. Notes:
   not supported;
 - Windows 10: not part of this acceptance run.
 
-## 11. Verdict
+## 12. Verdict
 
 - Scenarios passed:
 - Scenarios failed or blocked:

@@ -84,6 +84,52 @@ pub fn from_json(text: &str) -> Settings {
     }
 }
 
+/// Write the preferences back, keeping every part of the file this version does
+/// not know about.
+///
+/// The file is rewritten through a temporary file in the same directory so an
+/// interrupted write cannot leave a half-written `config.json` behind: either
+/// the old file or the new one survives.
+pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    // Start from what is on disk so unknown keys and unreadable values that a
+    // newer build wrote are not thrown away by an older one.
+    let mut document = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+
+    let root = document
+        .as_object_mut()
+        .expect("a JSON object was ensured above");
+    let overlay = root
+        .entry("overlay")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !overlay.is_object() {
+        // A non-object `overlay` value was already ignored on load; replacing it
+        // is how the user gets a usable file again.
+        *overlay = serde_json::Value::Object(serde_json::Map::new());
+    }
+    overlay
+        .as_object_mut()
+        .expect("an object was ensured above")
+        .insert(
+            "blur".to_string(),
+            serde_json::Value::Bool(settings.overlay.blur),
+        );
+
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, format!("{text}\n"))?;
+    std::fs::rename(&temporary, path)
+}
+
 /// Read every known preference, reporting the first key whose value was
 /// unusable so the caller can log it.
 fn from_document(document: &serde_json::Value) -> (Settings, Option<&'static str>) {
@@ -169,6 +215,91 @@ mod tests {
         let loaded = load(&path);
         assert!(!loaded.settings.overlay.blur);
         assert!(loaded.problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_preference_survives_a_reload() {
+        let dir = temp_dir("save-roundtrip");
+        let path = dir.join("config.json");
+        save(
+            &path,
+            &Settings {
+                overlay: OverlaySettings { blur: false },
+            },
+        )
+        .expect("write config");
+        let loaded = load(&path);
+        assert!(!loaded.settings.overlay.blur);
+        assert!(loaded.problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_keeps_preferences_this_version_does_not_know() {
+        let dir = temp_dir("save-preserve");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{ "overlay": { "blur": true, "future": 7 }, "other": "kept" }"#,
+        )
+        .expect("write config");
+        save(
+            &path,
+            &Settings {
+                overlay: OverlaySettings { blur: false },
+            },
+        )
+        .expect("rewrite config");
+        let text = std::fs::read_to_string(&path).expect("read config");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(document["overlay"]["blur"], serde_json::json!(false));
+        assert_eq!(document["overlay"]["future"], serde_json::json!(7));
+        assert_eq!(document["other"], serde_json::json!("kept"));
+        // No temporary file is left behind.
+        assert!(!dir.join("config.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_over_a_damaged_file_writes_a_usable_one() {
+        let dir = temp_dir("save-damaged");
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{ not json").expect("write damaged config");
+        save(
+            &path,
+            &Settings {
+                overlay: OverlaySettings { blur: false },
+            },
+        )
+        .expect("rewrite config");
+        let loaded = load(&path);
+        assert!(!loaded.settings.overlay.blur);
+        assert!(loaded.problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_target_reports_an_error_and_leaves_no_half_file() {
+        // A file where the parent directory should be makes `create_dir_all`
+        // fail, which is the portable stand-in for a read-only directory.
+        let dir = temp_dir("save-unwritable");
+        let blocker = dir.join("notes.txt");
+        std::fs::write(&blocker, "occupied").expect("write blocker");
+        let path = blocker.join("config.json");
+        let result = save(
+            &path,
+            &Settings {
+                overlay: OverlaySettings { blur: false },
+            },
+        );
+        assert!(result.is_err());
+        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&blocker).expect("blocker intact"),
+            "occupied"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

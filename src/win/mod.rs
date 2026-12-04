@@ -3,5 +3,6 @@
 pub mod log;
 pub mod overlay;
 pub mod sys;
+pub mod tray;
 
 pub use log::EventLog;

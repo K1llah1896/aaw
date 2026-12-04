@@ -12,12 +12,14 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
@@ -27,18 +29,20 @@ use windows::Win32::Graphics::Gdi::{
     FF_DONTCARE, FW_BOLD, HALFTONE, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowRect, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ULW_ALPHA, WINEVENT_OUTOFCONTEXT,
+    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::geometry::{Circle, Rect};
@@ -47,7 +51,7 @@ use crate::paths;
 use crate::session::{Attempt, Phase, Session};
 use crate::settings;
 use crate::store::{SessionRecord, Store, Stored};
-use crate::win::{sys, EventLog};
+use crate::win::{sys, tray, EventLog};
 
 const WINDOW_CLASS: PCWSTR = w!("AimAnywhereOverlayPoc");
 
@@ -130,11 +134,67 @@ static APP: OnceLock<Mutex<App>> = OnceLock::new();
 // mutex only exists so the window procedure can reach the state.
 unsafe impl Send for App {}
 
+/// What the user can ask the application to do. Every entry point -- a global
+/// shortcut, the tray menu, or the probe -- produces one of these, so the
+/// behaviour cannot drift between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Start a session, or end the running one.
+    ToggleShow,
+    /// Pause or resume without ending the session.
+    TogglePause,
+    /// Turn the blurred backdrop on or off and remember the choice.
+    ToggleBlur,
+    /// Open the profile directory in the file manager.
+    OpenDataFolder,
+    /// End the session and quit.
+    Exit,
+}
+
+impl Command {
+    fn name(self) -> &'static str {
+        match self {
+            Command::ToggleShow => "toggle_show",
+            Command::TogglePause => "toggle_pause",
+            Command::ToggleBlur => "toggle_blur",
+            Command::OpenDataFolder => "open_data_folder",
+            Command::Exit => "exit",
+        }
+    }
+}
+
+/// The state the tray menu renders. A snapshot, so the menu never holds the
+/// overlay's lock while it is on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuState {
+    pub visible: bool,
+    pub paused: bool,
+    pub blur: bool,
+}
+
+/// Name of the mutex that marks the one running instance. `Local\` scopes it to
+/// the logon session, which is the same scope a global shortcut lives in.
+const INSTANCE_MUTEX: PCWSTR = w!("Local\\aim-anywhere.single-instance");
+
+/// Set when the exit was asked for through the tray. The window procedure reads
+/// it to say where the exit came from.
+static EXIT_FROM_TRAY: AtomicBool = AtomicBool::new(false);
+
 /// Run the overlay until the process is asked to quit.
 pub fn run() -> AnyResult<()> {
+    // Claim the instance before touching the log: a second launch must leave
+    // the running copy's files alone.
+    let Some(_instance) = claim_single_instance()? else {
+        notify_user(
+            "aim-anywhere 已在运行。\n\n请使用任务栏通知区域中的图标来控制它；\
+             若要重新开始，请先从该菜单退出。",
+        );
+        return Ok(());
+    };
+
     let _ = sys::enable_per_monitor_dpi_awareness();
     let log_path = EventLog::default_path();
-    let mut log = EventLog::open_append(&log_path)?;
+    let mut log = EventLog::open_for_startup(&log_path)?;
     install_panic_hook(log_path.clone());
 
     log.event(&format!("start pid={}", std::process::id()));
@@ -158,6 +218,12 @@ pub fn run() -> AnyResult<()> {
 
     let hwnd = create_overlay_window(instance, work_area)?;
     log.event(&format!("hwnd={}", hwnd.0 as usize));
+
+    // The tray window must exist before the first icon, and a missing tray is
+    // not fatal: the shortcuts alone still control the overlay.
+    if let Err(error) = tray::create(instance) {
+        log.event(&format!("tray_failed stage=window error={error}"));
+    }
 
     let surface = Surface::new(work_area.width(), work_area.height())?;
     let text_surface = Surface::new(work_area.width(), work_area.height())?;
@@ -187,7 +253,24 @@ pub fn run() -> AnyResult<()> {
         app.render()?;
     }
 
-    register_hotkeys(hwnd)?;
+    register_hotkeys(hwnd).map_err(|error| {
+        // A shortcut that cannot be registered is the one startup failure the
+        // user must see: silently running with no way to show the overlay is
+        // exactly the "I pressed the keys and nothing happened" symptom. The
+        // attempt itself is logged in `register_hotkeys`, where the shortcut
+        // that failed is still known.
+        notify_user(&format!(
+            "aim-anywhere 无法启动：无法注册全局快捷键。\n\n{error}\n\n\
+             这通常意味着另一个程序已经占用了该组合键。"
+        ));
+        error
+    })?;
+
+    log_event(if tray::install() {
+        "tray_installed"
+    } else {
+        "tray_failed stage=icon"
+    });
     watch_foreground();
 
     run_message_loop()?;
@@ -282,6 +365,48 @@ fn install_panic_hook(log_path: PathBuf) {
     }));
 }
 
+/// `None` when another instance already owns the name. The handle is kept open
+/// for the life of the process: closing it would release the name.
+fn claim_single_instance() -> AnyResult<Option<HANDLE>> {
+    let handle = unsafe { CreateMutexW(None, false, INSTANCE_MUTEX)? };
+    // `CreateMutexW` succeeds and reports the existing object through the last
+    // error, so this is the documented way to detect the second instance.
+    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_running {
+        return Ok(None);
+    }
+    Ok(Some(handle))
+}
+
+/// Append a line to the event log from outside the state lock.
+pub fn log_event(message: &str) {
+    let Some(app) = APP.get() else { return };
+    if let Ok(mut app) = app.lock() {
+        app.log.event(message);
+    }
+}
+
+/// Snapshot the state the tray menu shows, so the menu never holds the lock.
+pub fn menu_state() -> Option<MenuState> {
+    let app = APP.get()?;
+    let app = app.lock().ok()?;
+    Some(MenuState {
+        visible: app.visible(),
+        paused: app.paused(),
+        blur: app.blur_enabled,
+    })
+}
+
+/// Show a message box, unless the caller is a headless run (the probe).
+fn notify_user(message: &str) {
+    let headless = std::env::var_os("AIM_ANYWHERE_HEADLESS").is_some_and(|value| value == "1");
+    if headless {
+        eprintln!("{message}");
+        return;
+    }
+    tray::notify(message);
+}
+
 fn register_window_class(instance: HINSTANCE) -> AnyResult<()> {
     let class = WNDCLASSW {
         style: Default::default(),
@@ -354,11 +479,20 @@ fn register_hotkeys(hwnd: HWND) -> AnyResult<()> {
     use crate::hotkeys::{PAUSE_DESCRIPTION, PAUSE_VK, SHOW_HIDE_DESCRIPTION, SHOW_HIDE_VK};
     let modifiers = hotkey_modifiers();
     unsafe {
-        RegisterHotKey(Some(hwnd), HOTKEY_SHOW_HIDE, modifiers, SHOW_HIDE_VK).map_err(|error| {
-            format!("{SHOW_HIDE_DESCRIPTION} (show/hide) could not be registered: {error}")
-        })?;
+        if let Err(error) = RegisterHotKey(Some(hwnd), HOTKEY_SHOW_HIDE, modifiers, SHOW_HIDE_VK) {
+            log_event(&format!(
+                "startup_failed reason=hotkey shortcut=\"{SHOW_HIDE_DESCRIPTION}\" error={error}"
+            ));
+            return Err(format!(
+                "{SHOW_HIDE_DESCRIPTION} (show/hide) could not be registered: {error}"
+            )
+            .into());
+        }
         if let Err(error) = RegisterHotKey(Some(hwnd), HOTKEY_PAUSE, modifiers, PAUSE_VK) {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SHOW_HIDE);
+            log_event(&format!(
+                "startup_failed reason=hotkey shortcut=\"{PAUSE_DESCRIPTION}\" error={error}"
+            ));
             return Err(
                 format!("{PAUSE_DESCRIPTION} (pause) could not be registered: {error}").into(),
             );
@@ -466,7 +600,14 @@ unsafe extern "system" fn wnd_proc(
 
     if message == WM_CLOSE {
         // Teardown must not need the state lock: `DestroyWindow` sends
-        // `WM_DESTROY` back into this procedure before it returns.
+        // `WM_DESTROY` back into this procedure before it returns, so every
+        // state change happens first and the lock is released.
+        let reason = if EXIT_FROM_TRAY.swap(false, Ordering::SeqCst) {
+            "tray"
+        } else {
+            "close"
+        };
+        finish_training(reason);
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -478,9 +619,13 @@ unsafe extern "system" fn wnd_proc(
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SHOW_HIDE);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE);
         }
+        let removed = tray::remove();
         if let Some(app) = APP.get() {
             if let Ok(mut app) = app.lock() {
-                app.log.event("hotkeys_unregistered");
+                app.log.event(&format!(
+                    "hotkeys_unregistered tray_removed={}",
+                    removed as u8
+                ));
             }
         }
         unsafe { PostQuitMessage(0) };
@@ -548,47 +693,159 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// End any running session and record where the exit came from. Runs before the
+/// window is destroyed so the order is always session, then resources.
+fn finish_training(reason: &str) {
+    let Some(app) = APP.get() else { return };
+    let Ok(mut app) = app.lock() else { return };
+    let now = app.now_ms();
+    let ended = app.end_session(now);
+    app.log
+        .event(&format!("exit reason={reason} session_ended={ended}"));
+}
+
 /// Apply a global shortcut. Runs outside the window-procedure lock.
 fn handle_hotkey(hotkey: i32) {
+    log_event(&format!("hotkey_received id={hotkey}"));
+    let command = match hotkey {
+        HOTKEY_SHOW_HIDE => Command::ToggleShow,
+        HOTKEY_PAUSE => Command::TogglePause,
+        other => {
+            log_event(&format!("hotkey_unknown id={other}"));
+            return;
+        }
+    };
+    handle_command("hotkey", command);
+}
+
+/// Run one command and bring the surface up to date. Every entry point lands
+/// here, so a shortcut and a menu click cannot behave differently.
+pub fn handle_command(source: &str, command: Command) {
+    log_event(&format!("command source={source} name={}", command.name()));
+    match command {
+        // These two touch the shell and the window manager rather than the
+        // training state, so they run without the state lock.
+        Command::OpenDataFolder => {
+            open_data_folder();
+            return;
+        }
+        Command::Exit => {
+            request_exit();
+            return;
+        }
+        Command::ToggleShow | Command::TogglePause | Command::ToggleBlur => {}
+    }
     let Some(app) = APP.get() else { return };
     if let Ok(mut app) = app.lock() {
-        app.log.event(&format!("hotkey_received id={hotkey}"));
-        let now = app.now_ms();
-        match hotkey {
-            HOTKEY_SHOW_HIDE => {
-                if app.visible() {
-                    app.end_session(now);
-                } else {
-                    app.start_session(now);
-                    app.paint_then_capture_backdrop();
-                }
-                app.log_state();
-            }
-            HOTKEY_PAUSE => {
-                if !app.visible() {
-                    // Pausing while hidden is meaningless; record it so the
-                    // probe can tell the user pressed the key.
-                    app.log.event("pause_ignored reason=hidden");
-                } else if app.paused() {
-                    app.session.resume(now);
-                    app.log.event("resume");
-                    app.log_target();
-                    app.log_state();
-                    app.paint_then_capture_backdrop();
-                } else {
-                    app.session.pause(now);
-                    app.log.event("pause reason=shortcut");
-                    app.log_state();
-                }
-            }
-            other => {
-                app.log.event(&format!("hotkey_unknown id={other}"));
-            }
-        }
+        apply(&mut app, command);
     }
     sync_window();
 }
 
+fn apply(app: &mut App, command: Command) {
+    let now = app.now_ms();
+    match command {
+        Command::ToggleShow => {
+            if app.visible() {
+                app.end_session(now);
+            } else {
+                app.start_session(now);
+                app.paint_then_capture_backdrop();
+            }
+            app.log_state();
+        }
+        Command::TogglePause => {
+            if !app.visible() {
+                // Pausing while hidden is meaningless; record it so a probe or a
+                // reader of the log can tell the key was pressed.
+                app.log.event("pause_ignored reason=hidden");
+            } else if app.paused() {
+                app.session.resume(now);
+                app.log.event("resume");
+                app.log_target();
+                app.log_state();
+                app.paint_then_capture_backdrop();
+            } else {
+                app.session.pause(now);
+                app.log.event("pause reason=shortcut");
+                app.log_state();
+            }
+        }
+        Command::ToggleBlur => {
+            app.blur_enabled = !app.blur_enabled;
+            app.log
+                .event(&format!("settings blur={}", app.blur_enabled as u8));
+            match paths::config_path() {
+                None => app.log.event("settings_write_skipped reason=no_data_dir"),
+                Some(path) => {
+                    let settings = settings::Settings {
+                        overlay: settings::OverlaySettings {
+                            blur: app.blur_enabled,
+                        },
+                    };
+                    match settings::save(&path, &settings) {
+                        Ok(()) => app.log.event(&format!(
+                            "settings_written blur={} path={}",
+                            app.blur_enabled as u8,
+                            path.display()
+                        )),
+                        // The new value still applies for this run; only the
+                        // next start falls back to the previous file.
+                        Err(error) => app.log.event(&format!(
+                            "settings_write_failed path={} error={error}",
+                            path.display()
+                        )),
+                    }
+                }
+            }
+            if app.capturing() {
+                app.backdrop = None;
+                if app.blur_enabled {
+                    app.paint_then_capture_backdrop();
+                }
+            }
+        }
+        Command::OpenDataFolder | Command::Exit => {}
+    }
+}
+
+/// Ask the window to close, which is the single exit path.
+fn request_exit() {
+    EXIT_FROM_TRAY.store(true, Ordering::SeqCst);
+    let Some(app) = APP.get() else { return };
+    let Ok(app) = app.lock() else { return };
+    let hwnd = app.hwnd;
+    drop(app);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn open_data_folder() {
+    let opened = (|| -> AnyResult<()> {
+        let dir = paths::data_dir().ok_or("no profile directory on this machine")?;
+        std::fs::create_dir_all(&dir)?;
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &windows::core::HSTRING::from(dir.to_string_lossy().as_ref()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        // `ShellExecuteW` reports values above 32 on success.
+        if result.0 as isize <= 32 {
+            return Err(format!("ShellExecuteW failed with {}", result.0 as isize).into());
+        }
+        Ok(())
+    })();
+    match opened {
+        Ok(()) => log_event("data_folder_opened"),
+        Err(error) => log_event(&format!("data_folder_open_failed error={error}")),
+    }
+}
 impl App {
     fn start_session(&mut self, now_ms: u64) {
         let ended = self.session.show(now_ms);
@@ -1168,74 +1425,12 @@ impl Drop for Surface {
     }
 }
 
-/// Three-pass box blur, a cheap gaussian approximation. Each pass uses prefix
-/// sums, so the cost is linear in pixels regardless of the radius. Alpha bytes
-/// are ignored: the backdrop's opacity is applied when it is composited.
+/// Three-pass box blur of the snapshot surface, a cheap gaussian
+/// approximation. The pixel loop itself lives in [`crate::blur`] so it can be
+/// tested without a window; this is only the surface adapter.
 fn blur(surface: &mut Surface, radius: i32, passes: usize) {
-    let width = surface.width as usize;
-    let height = surface.height as usize;
-    if radius <= 0 || width == 0 || height == 0 {
-        return;
-    }
-    let radius = (radius as usize)
-        .min((width.min(height)).saturating_sub(1) / 2)
-        .max(1);
-    let mut scratch = vec![0u32; width * height];
-    let mut prefix = vec![0u64; (width.max(height) + 2) * 3];
-
-    for _ in 0..passes {
-        {
-            let canvas = surface.canvas();
-            for row in 0..height {
-                let base = row * width;
-                for column in 0..width {
-                    let pixel = canvas[base + column];
-                    let index = (column + 1) * 3;
-                    prefix[index] += ((pixel >> 16) & 0xff) as u64;
-                    prefix[index + 1] += ((pixel >> 8) & 0xff) as u64;
-                    prefix[index + 2] += (pixel & 0xff) as u64;
-                }
-                for column in 0..width {
-                    let from = column.saturating_sub(radius);
-                    let to = (column + radius).min(width - 1);
-                    scratch[base + column] = average(&prefix, from, to);
-                }
-                prefix.fill(0);
-            }
-        }
-        {
-            let canvas = surface.canvas();
-            for column in 0..width {
-                for row in 0..height {
-                    let pixel = scratch[row * width + column];
-                    let index = (row + 1) * 3;
-                    prefix[index] += ((pixel >> 16) & 0xff) as u64;
-                    prefix[index + 1] += ((pixel >> 8) & 0xff) as u64;
-                    prefix[index + 2] += (pixel & 0xff) as u64;
-                }
-                for row in 0..height {
-                    let from = row.saturating_sub(radius);
-                    let to = (row + radius).min(height - 1);
-                    canvas[row * width + column] = average(&prefix, from, to);
-                }
-                prefix.fill(0);
-            }
-        }
-    }
-}
-
-/// Mean of `prefix[from..=to]` for the three colour channels.
-///
-/// `prefix` holds running sums with an extra leading zero triple, so the range
-/// sum is `prefix[to + 1] - prefix[from]`.
-fn average(prefix: &[u64], from: usize, to: usize) -> u32 {
-    let base = (from) * 3;
-    let end = (to + 1) * 3;
-    let count = (to - from + 1) as u64;
-    let red = (prefix[end] - prefix[base]) / count;
-    let green = (prefix[end + 1] - prefix[base + 1]) / count;
-    let blue = (prefix[end + 2] - prefix[base + 2]) / count;
-    ((red as u32) << 16) | ((green as u32) << 8) | (blue as u32)
+    let (width, height) = (surface.width as usize, surface.height as usize);
+    crate::blur::blur(surface.canvas(), width, height, radius, passes);
 }
 
 /// Scale the blurred backdrop to full size, darken it, and premultiply it, so a

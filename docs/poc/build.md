@@ -66,7 +66,10 @@ the CI check in `.github/workflows/ci.yml`.
 target\release\aim-anywhere.exe
 ```
 
-The overlay starts hidden. Nothing is visible until you press a shortcut:
+The binary has no console window: started from Explorer, a shortcut, or a shell,
+it returns the prompt immediately and keeps running in the background. A tray
+icon appears and is the only visible entry point; the overlay itself starts
+hidden until you press a shortcut.
 
 | Shortcut | Effect |
 | --- | --- |
@@ -77,19 +80,48 @@ The overlay starts hidden. Nothing is visible until you press a shortcut:
 registered by other applications on the acceptance machine, and a conflicting
 registration makes the overlay refuse to start.
 
-Closing the overlay window (or the process) unregisters both shortcuts. To stop
-a stuck instance: `taskkill /F /IM aim-anywhere.exe`.
+Right-clicking the tray icon offers the same actions, plus the two that have no
+shortcut:
+
+| Tray item | Effect |
+| --- | --- |
+| Show overlay / Hide overlay | same as `Ctrl+Alt+Shift+A` |
+| Pause training / Resume training | same as `Ctrl+Alt+Shift+P`; greyed out while the overlay is hidden |
+| Blur the desktop behind targets | toggles `overlay.blur` and writes the choice to `config.json` |
+| Open data folder | opens `%LOCALAPPDATA%\aim-anywhere` in Explorer |
+| Exit | ends a running session, stores it, releases the shortcuts and removes the icon |
+
+The menu is rebuilt every time it opens, so it always shows the current state
+(checkmark on the blur item, pause item greyed out while hidden).
+
+Only one instance runs at a time. Starting it again shows a message box — "已在
+运行" — instead of silently doing nothing, and leaves the first instance (and
+its shortcuts) untouched. That message box is the answer to the most common
+"the shortcut does nothing" report: either the process is gone, or a different
+one owns the keys.
+
+Closing the overlay window with `WM_CLOSE` (for example from Task Manager's
+window list) is a normal exit. It unregisters both shortcuts, stores the session
+in progress, and removes the tray icon. To stop a stuck instance:
+`taskkill /F /IM aim-anywhere.exe`.
 
 ### Event log
 
-The overlay appends to `%TEMP%\aim-anywhere-poc.log`. Override the path with
+The overlay appends to `%LOCALAPPDATA%\aim-anywhere\aim-anywhere.log`, the same
+folder as `config.json` and `sessions.db`. Override the path with
 `AIM_ANYWHERE_POC_LOG`. A path that cannot be written is reported as a fatal
 error at startup rather than silently ignored, because the log is the evidence
 trail for the acceptance record.
 
-If startup fails, the reason is also written next to the log as
-`aim-anywhere-poc.stderr.log` when the process was started by `poc-verify`,
-since the GUI subsystem binary has no console.
+Because there is no console, that file is the only place diagnostics survive;
+`aim-anywhere.exe` also mirrors every line to stderr, which is a no-op when
+nothing is attached but still reaches a debugger or a redirected shell.
+`AIM_ANYWHERE_POC_LOG` wins over the profile directory, which is how
+`poc-verify` points both processes at one file.
+
+The file is emptied once at startup when it is larger than 1 MiB. The check
+happens only on the startup path, so a long-running installation cannot grow
+without bound and a busy session can never be truncated mid-run.
 
 Useful lines:
 
@@ -97,15 +129,29 @@ Useful lines:
 | --- | --- |
 | `start pid=…` | process start |
 | `work_area left=… top=… right=… bottom=…` | the work area the layout is built for |
-| `layout target=i x=… y=… r=…` | target positions the overlay actually uses |
 | `hwnd=…` | overlay window handle |
 | `hotkeys_registered …` | both shortcuts were claimed |
-| `state visible=… paused=…` | state after a shortcut |
+| `startup_failed reason=hotkey shortcut=… error=…` | a shortcut could not be claimed; the process exits |
+| `tray_installed` / `tray_failed stage=window\|icon` | notification icon registered (or why not) |
+| `tray_reinstalled reason=taskbar_created` | Explorer restarted; the icon was re-added |
+| `command source=hotkey\|tray name=…` | a shortcut or a tray item was applied |
+| `session_start …` / `target x=… y=… r=…` | a session began and where its first target is |
+| `hit …` / `miss …` | click bookkeeping for the current session |
+| `pause reason=shortcut\|foreground` | why capture stopped |
 | `paint_state … nonzero_pixels=…` | the layered surface actually holds pixels |
-| `hit target=i …` | a click was counted on a target |
-| `click_ignored …` | a click landed outside every target |
-| `hotkeys_unregistered` | shortcuts released on exit |
+| `backdrop_captured … elapsed_ms=…` | the desktop snapshot behind the targets was taken and blurred |
+| `settings_written blur=… path=…` | the tray toggle changed the stored preference |
+| `session_end mode=… hits=… misses=… stored=…` | a session ended and whether it reached the database |
+| `exit reason=close\|tray session_ended=…` | shutdown path |
+| `hotkeys_unregistered tray_removed=…` | shortcuts and icon released |
 | `process_exit …` | normal shutdown |
+
+### Headless mode
+
+`AIM_ANYWHERE_HEADLESS=1` suppresses the message boxes (`aim-anywhere` uses it
+under the probe, which has no one to dismiss them). It does not change
+behaviour, only reporting: a startup failure that would have shown a dialog is
+written to stderr instead.
 
 ## Running the automated probe
 
@@ -115,7 +161,14 @@ target\release\poc-verify.exe --log C:\Users\<you>\AppData\Local\Temp\poc-probe.
 
 The probe creates an ordinary top-level window, makes it foreground, starts the
 overlay, drives it through the shortcuts, and checks visibility, focus, pointer
-routing and cleanup. It exits `0` only when every check passes.
+routing, session metrics, the backdrop, the tray and both exit paths. It exits
+`0` only when every check passes (currently 58).
+
+Tray actions are not clicked: the probe finds the `aim-anywhere-tray` window and
+posts `WM_COMMAND` with the menu id, which is exactly what `TrackPopupMenu` would
+post. It also starts a second instance to prove the single-instance mutex, and
+runs one session in a throwaway `AIM_ANYWHERE_DATA_DIR` so an Exit check can
+confirm the session is stored before the process goes away.
 
 Options:
 
@@ -140,6 +193,6 @@ a substitute for observing the overlay on a real desktop.
 cargo test
 ```
 
-Covers target geometry, hit-testing math, overlay state transitions and the
-shortcut definition. These run on any platform, including CI, and say nothing
-about native window behaviour.
+Covers target geometry, hit-testing math, session bookkeeping, the box blur,
+preference loading and saving, and the shortcut definition. These run on any
+platform, including CI, and say nothing about native window behaviour.

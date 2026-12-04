@@ -43,13 +43,16 @@ mod real {
 
     use aim_anywhere::geometry::Rect;
     use aim_anywhere::hotkeys;
+    use aim_anywhere::win::tray::{MENU_EXIT, MENU_TOGGLE_SHOW};
     use aim_anywhere::win::{sys, EventLog};
 
     const OVERLAY_CLASS: &str = "AimAnywhereOverlayPoc";
+    const TRAY_CLASS: &str = "aim-anywhere-tray";
     const BASE_CLASS: &str = "AimAnywhereProbeBase";
     const PROBE_HOTKEY_ID: i32 = 9100;
     const HT_TRANSPARENT: i32 = -1;
     const HT_CLIENT: i32 = 1;
+    const WM_COMMAND: u32 = 0x0111;
 
     static BASE_CLICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -93,7 +96,9 @@ mod real {
             for (name, ok, detail) in &self.entries {
                 let result = if *ok { "pass" } else { "fail" };
                 println!("{result:4}  {name}  ({detail})");
-                log.event(&format!("probe_check name={name} result={result}"));
+                log.event(&format!(
+                    "probe_check name={name} result={result} detail={detail}"
+                ));
             }
             let summary = format!(
                 "probe summary passed={} failed={}",
@@ -271,6 +276,51 @@ mod real {
             "window not visible before the first shortcut",
         );
 
+        // A second launch must leave this instance, its shortcuts, and its log
+        // alone.
+        let starts_before = count_occurrences(&log_path, "start pid=");
+        let mut second = ChildGuard::spawn(&overlay_exe, &log_path, Some(&data_dir))?;
+        let second_exit = second.wait_exit(Duration::from_secs(10));
+        second.disarm();
+        let starts_after = count_occurrences(&log_path, "start pid=");
+        checks.record(
+            "second-instance-exits",
+            second_exit == Some(0) && starts_after == starts_before,
+            format!("exit={second_exit:?} start_lines={starts_after} (was {starts_before})"),
+        );
+        let still_owned = try_register_probe_hotkey();
+        checks.record(
+            "second-instance-keeps-shortcuts",
+            still_owned.is_err(),
+            match &still_owned {
+                Ok(()) => "the first instance lost its shortcut".to_string(),
+                Err(error) => format!("{} still owned: {error}", hotkeys::SHOW_HIDE_DESCRIPTION),
+            },
+        );
+        if still_owned.is_ok() {
+            unsafe {
+                let _ = UnregisterHotKey(None, PROBE_HOTKEY_ID);
+            }
+        }
+
+        // The resident half of the process: a tray window and its icon.
+        let tray = poll_until(Duration::from_secs(5), Duration::from_millis(50), || {
+            find_window_by_class(TRAY_CLASS)
+        });
+        checks.record(
+            "tray-window-created",
+            tray.is_some(),
+            match tray {
+                Some(hwnd) => format!("hwnd={}", hwnd_id(hwnd)),
+                None => "no tray window".to_string(),
+            },
+        );
+        checks.record(
+            "tray-icon-installed",
+            poll_log(&log_path, "tray_installed", Duration::from_secs(5)),
+            "the shell accepted the notification icon",
+        );
+
         let ex_style = window_ex_style(overlay);
         let required = [
             ("WS_EX_LAYERED", 0x0008_0000isize),
@@ -386,10 +436,16 @@ mod real {
         }
 
         // 3. A capturing overlay paints the target, the backdrop and the HUD.
-        let painted = poll_until(Duration::from_secs(3), Duration::from_millis(40), || {
-            last_line_of(&read_log(&log_path), "paint_state")
-        });
-        let painted = painted.unwrap_or_default();
+        //    The backdrop arrives a snapshot later, so wait for the frame that
+        //    actually carries it: a layered window is hit-tested per pixel, and
+        //    only a painted gap belongs to the overlay (see step 4).
+        let painted = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            let line = last_line_of(&read_log(&log_path), "paint_state")?;
+            let backdrop_pixels = field_i64(&line, "backdrop_pixels=").unwrap_or(0);
+            (backdrop_pixels > 10_000).then_some(line)
+        })
+        .or_else(|| last_line_of(&read_log(&log_path), "paint_state"))
+        .unwrap_or_default();
         let nonzero = field_i64(&painted, "nonzero_pixels=").unwrap_or(0);
         let target_pixels = field_i64(&painted, "target_pixels=").unwrap_or(0);
         let backdrop_pixels = field_i64(&painted, "backdrop_pixels=").unwrap_or(0);
@@ -427,7 +483,9 @@ mod real {
         );
 
         // 4. Pointer routing under the capture contract: the overlay owns every
-        //    point in the work area, not only the target.
+        //    point in the work area, not only the target. `WM_NCHITTEST` answers
+        //    from the capture state, while `WindowFromPoint` additionally asks
+        //    the layered window whether that pixel is painted at all.
         let Some((target_x, target_y, target_radius)) = first_target else {
             return Ok(());
         };
@@ -730,6 +788,111 @@ mod real {
         );
 
         run_without_blur(options, log, checks, work_area)?;
+        run_tray_exit(options, checks, work_area)?;
+        Ok(())
+    }
+
+    /// Third run: the tray menu drives the overlay, and exiting from it stores
+    /// the session in progress before anything is released.
+    fn run_tray_exit(options: &Options, checks: &mut Checks, work_area: Rect) -> AnyResult<()> {
+        let data_dir = fresh_data_dir("tray-exit");
+        let log_path = options.log.with_extension("trayexit.log");
+        let mut log_handle = EventLog::create(&log_path)?;
+        log_handle.event(&format!(
+            "probe_run=tray-exit data_dir={}",
+            data_dir.display()
+        ));
+        let overlay_exe = sibling_executable("aim-anywhere.exe")
+            .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
+        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path, Some(&data_dir))?;
+        let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            find_window_by_class(OVERLAY_CLASS)
+        }) else {
+            checks.fail("tray-menu-actions-logged", "overlay window never appeared");
+            return Ok(());
+        };
+        let Some(tray) = poll_until(Duration::from_secs(5), Duration::from_millis(50), || {
+            find_window_by_class(TRAY_CLASS)
+        }) else {
+            checks.fail("tray-menu-actions-logged", "tray window never appeared");
+            return Ok(());
+        };
+        // A point in the corner of the work area: any target keeps at least its
+        // radius from the edges, so this always records a miss.
+        let corner = (work_area.left + 2, work_area.top + 2);
+
+        // 1. Show through the menu.
+        let starts = count_occurrences(&log_path, "session_start");
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let shown = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (is_visible(overlay) && count_occurrences(&log_path, "session_start") > starts)
+                .then_some(())
+        });
+        pump_loop(Duration::from_millis(200));
+        let command_line = last_line_of(&read_log(&log_path), "name=toggle_show");
+        checks.record(
+            "tray-menu-actions-logged",
+            shown.is_some() && command_line.is_some(),
+            match &command_line {
+                Some(line) => line.clone(),
+                None => "no tray command in the log".to_string(),
+            },
+        );
+        post_click(overlay, corner, work_area);
+        pump_loop(Duration::from_millis(200));
+
+        // 2. Hide through the same entry: the menu command toggles.
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let hidden = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (!is_visible(overlay)).then_some(())
+        });
+        checks.record(
+            "tray-toggle-hides-overlay",
+            hidden.is_some(),
+            "a second toggle_show command hid the overlay",
+        );
+
+        // 3. Show again with one attempt, then exit from the menu: the session
+        //    must be stored before the process goes away.
+        let starts = count_occurrences(&log_path, "session_start");
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let reshown = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (is_visible(overlay) && count_occurrences(&log_path, "session_start") > starts)
+                .then_some(())
+        });
+        pump_loop(Duration::from_millis(200));
+        post_click(overlay, corner, work_area);
+        pump_loop(Duration::from_millis(200));
+        checks.record(
+            "tray-menu-resumes-training",
+            reshown.is_some(),
+            "the menu started a fresh session after hiding",
+        );
+        post_command(tray, MENU_EXIT);
+        let exited = overlay_child.wait_exit(Duration::from_secs(10));
+        overlay_child.disarm();
+
+        let text = read_log(&log_path);
+        // `session_end mode=` rather than `session_end`, which would also match
+        // the `session_ended=` field of the exit line.
+        let session_end = text.find("session_end mode=");
+        let exit_line = text.find("exit reason=tray");
+        let ordered = session_end
+            .zip(exit_line)
+            .is_some_and(|(session_end, exit_line)| session_end < exit_line);
+        let stored = last_line_of(&text, "session_end mode=")
+            .map(|line| line.contains("stored=inserted"))
+            .unwrap_or(false);
+        checks.record(
+            "exit-finalizes-session",
+            exited == Some(0) && ordered && stored,
+            format!("exit={exited:?} session_end_before_exit={ordered} stored={stored}"),
+        );
+        checks.record(
+            "tray-icon-removed-on-exit",
+            text.contains("tray_removed=1"),
+            "the exit path removed the notification icon",
+        );
         Ok(())
     }
 
@@ -1124,6 +1287,9 @@ mod real {
                 .unwrap_or_else(|_| Stdio::null());
             let mut command = Command::new(program);
             command.args(arguments).env("AIM_ANYWHERE_POC_LOG", log);
+            // The probe is headless by nature: never let a child open a message
+            // box that nobody would dismiss.
+            command.env("AIM_ANYWHERE_HEADLESS", "1");
             // Keep the run's settings and scores out of the real profile.
             if let Some(directory) = data_dir {
                 command.env(aim_anywhere::paths::DATA_DIR_ENV, directory);
@@ -1218,6 +1384,14 @@ mod real {
         let packed = ((client_y as isize & 0xffff) << 16) | (client_x as isize & 0xffff);
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(packed));
+        }
+    }
+
+    /// Choose a menu entry the way a click on a real menu does: the shell posts
+    /// this to the tray window. Same code path, no pointer involved.
+    fn post_command(hwnd: HWND, id: usize) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id), LPARAM(0));
         }
     }
 

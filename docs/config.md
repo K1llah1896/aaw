@@ -32,9 +32,26 @@
 - 文件不可读（权限、被占用）→ 全部默认值，记 `settings_read_failed`。
 - `overlay` 不是对象 → `overlay.blur` 用默认值。
 - `overlay.blur` 不是布尔（`"true"`、`1`、`null` 都算）→ 用默认值。
-- 未知键 → 忽略，不报错，也不写回文件。程序从不修改用户配置文件。
+- 未知键 → 忽略，不报错，读取时也不回写。
+- 程序只有在用户主动改设置时才写这个文件（目前唯一的入口是托盘菜单里的「模糊背景」开关），启动和训练都不会凭空写入。
 
 对应的日志事件名：`settings_read_failed`（读失败）、`settings_parse_problem`（整份文档不是合法 JSON）、`settings_value_ignored key=<键>`（单个值类型不对）、`settings_unavailable`（拿不到数据目录，读写都不做）。
+
+## 什么时候写
+
+写只发生在用户改设置的那一刻，不在退出时批量落盘：
+
+1. 读现有文件 → 解析成 JSON 对象（读不到、解析失败、顶层不是对象都当作空对象）→ 保留所有它不认识的键（包括 `overlay` 下别的子键，以及未来版本写的键）→ 只改被管理的那个键。这样旧版本不会把新版本写的偏好抹掉。
+2. 写到同目录的 `config.json.tmp`，成功后 `rename` 覆盖 `config.json`。目标目录不存在时先创建。
+3. 改名是原子的：进程在写一半时被杀，用户看到的仍是上一份完整文件，不会出现半截 JSON。
+
+写失败时不会打断用户操作：内存里的新值立即生效（本次运行照新设置走），只是没落到磁盘，日志记一条
+
+```
+settings_write_failed path=… error=…
+```
+
+下次启动读到的是旧值。拿不到数据目录时（`LOCALAPPDATA` 缺失且没设 `AIM_ANYWHERE_DATA_DIR`）不做写入，记 `settings_write_skipped reason=no_data_dir`。成功时记 `settings_written blur=<true|false> path=…`。
 
 ## 成绩数据库
 

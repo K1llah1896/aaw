@@ -1,18 +1,29 @@
 //! Line-oriented event log used as PoC evidence.
 //!
 //! Both the overlay and the probe write to the same file so a run leaves one
-//! chronological record of overlay events and probe actions.
+//! chronological record of overlay events and probe actions. The application
+//! itself has no console, so this file is the only place its diagnostics
+//! survive.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// A log larger than this is emptied once, at startup, so an installation that
+/// runs for months does not grow without bound. The check never happens on the
+/// write path.
+pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
 pub struct EventLog {
     path: PathBuf,
     file: File,
     start: Instant,
     last_error: Option<String>,
+    /// Also write every line to stderr. Meaningful only for the application
+    /// itself: with no console attached the write is a no-op, but a debugger or
+    /// a redirected shell still sees it.
+    mirror_stderr: bool,
 }
 
 impl EventLog {
@@ -34,20 +45,51 @@ impl EventLog {
     /// Open an existing file for appending (creating it if needed).
     pub fn open_append(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             path,
             file,
             start: Instant::now(),
             last_error: None,
+            mirror_stderr: false,
         })
     }
 
-    /// Resolve the log path from `AIM_ANYWHERE_POC_LOG`, or the temp dir.
+    /// Open the log for an application run: keep previous lines, but empty the
+    /// file first when it grew past [`MAX_LOG_BYTES`]. Every line is mirrored to
+    /// stderr as well.
+    pub fn open_for_startup(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let oversized = std::fs::metadata(&path)
+            .map(|metadata| metadata.len() > MAX_LOG_BYTES)
+            .unwrap_or(false);
+        if oversized {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&path, b"")?;
+        }
+        let mut log = Self::open_append(path)?;
+        log.mirror_stderr = true;
+        Ok(log)
+    }
+
+    /// Resolve the log path from `AIM_ANYWHERE_POC_LOG`, else the profile
+    /// directory, else the temp dir (a machine with no profile at all).
     pub fn default_path() -> PathBuf {
-        std::env::var_os("AIM_ANYWHERE_POC_LOG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("aim-anywhere-poc.log"))
+        if let Some(path) = std::env::var_os("AIM_ANYWHERE_POC_LOG") {
+            return PathBuf::from(path);
+        }
+        crate::paths::data_dir()
+            .map(|dir| dir.join("aim-anywhere.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("aim-anywhere.log"))
     }
 
     pub fn path(&self) -> &Path {
@@ -92,6 +134,10 @@ impl EventLog {
         }
         if let Err(error) = self.file.flush() {
             self.last_error = Some(error.to_string());
+        }
+        if self.mirror_stderr {
+            // A GUI binary has no console; this write is then a silent no-op.
+            eprintln!("t={elapsed} {message}");
         }
     }
 }
