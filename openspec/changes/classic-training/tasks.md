@@ -46,7 +46,7 @@
 
 - [x] 8.1 Run the full probe on the Windows 11 x64 acceptance machine with the accepted configuration; verify it reports `passed=` with `failed=0` and the log contains a complete session with hits, misses, and a stored result.
 - [x] 8.2 Add a `classic-training` section to `docs/poc/windows-11-acceptance-record.md` with the capture, backdrop, timing, and persistence evidence, and mark the target-only pass-through conclusions as superseded by this change; verify the record states both the superseded status and the new measured values.
-- [ ] 8.3 Push the change and confirm both CI jobs pass; verify the Linux logic job and the Windows x64 build job report success on the pushed commit.
+- [x] 8.3 Push the change and confirm both CI jobs pass; verify the Linux logic job and the Windows x64 build job report success on the pushed commit.
 
 ## Workflow follow-up
 
