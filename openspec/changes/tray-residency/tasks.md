@@ -38,4 +38,5 @@
 - [x] 6.2 更新 `docs/poc/build.md`：无控制台启动、日志位置与格式、`AIM_ANYWHERE_HEADLESS` 的含义、托盘动作清单
 - [x] 6.3 更新 `docs/config.md`：配置文件何时被写入、写失败的行为
 - [x] 6.4 `docs/poc/windows-11-acceptance-record.md` 增加手工检查项：托盘图标存在、菜单五项可用、暂停项在隐藏时置灰、切换模糊后重启仍生效、退出后快捷键可被其他程序占用、重启 Explorer 后图标恢复
-- [ ] 6.5 `cargo fmt` + `cargo clippy --all-targets -- -D warnings` + `cargo test` 全绿，探针全过，CI 首跑绿
+- [x] 6.5 `cargo fmt` + `cargo clippy --all-targets -- -D warnings` + `cargo test` 全绿，探针全过，CI 首跑绿
+  - 本地 `cargo test` 42 passed、clippy 与 fmt 干净；Windows 实机探针 `probe summary passed=58 failed=0`；CI run 47283053274 两个 job 全 success
