@@ -11,7 +11,28 @@ use rusqlite::{params, Connection};
 use crate::session::SessionResult;
 
 /// Version of the table layout this build writes.
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// Version 2 added `sensitivity_scale`. A database written by an older build is
+/// migrated in place when it is opened; a newer one is left untouched.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// The column the version-1 layout lacks.
+const SCALE_COLUMN: &str = "sensitivity_scale";
+
+/// The version-1 table, kept so the migration can be tested against the real
+/// layout instead of a paraphrase of it.
+#[cfg(test)]
+const VERSION_1_SCHEMA: &str = "CREATE TABLE sessions (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     schema_version INTEGER NOT NULL,
+     mode TEXT NOT NULL,
+     started_at_ms INTEGER NOT NULL,
+     duration_ms INTEGER NOT NULL,
+     hits INTEGER NOT NULL,
+     misses INTEGER NOT NULL,
+     accuracy REAL,
+     mean_reaction_ms INTEGER
+ );";
 
 /// What recording a finished session did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +81,14 @@ impl Store {
     }
 
     fn prepare(connection: Connection) -> Result<Self, String> {
-        if let Err(error) = connection.execute_batch(
+        let found = user_version(&connection)?;
+        if found > SCHEMA_VERSION {
+            // Write nothing: a newer build owns this file's layout.
+            return Err(format!(
+                "store_version_unsupported found={found} supported={SCHEMA_VERSION}"
+            ));
+        }
+        if let Err(error) = connection.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS sessions (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  schema_version INTEGER NOT NULL,
@@ -70,13 +98,26 @@ impl Store {
                  hits INTEGER NOT NULL,
                  misses INTEGER NOT NULL,
                  accuracy REAL,
-                 mean_reaction_ms INTEGER
-             );",
-        ) {
+                 mean_reaction_ms INTEGER,
+                 {SCALE_COLUMN} REAL
+             );"
+        )) {
             return Err(format!("database_unavailable error={error}"));
         }
-        if let Err(error) = connection.pragma_update(None, "user_version", SCHEMA_VERSION) {
-            return Err(format!("database_unavailable error={error}"));
+        // `CREATE TABLE IF NOT EXISTS` leaves a version-1 table alone, so the
+        // added column needs its own step. Checking the columns rather than only
+        // the version also repairs a file whose version was already bumped.
+        if !has_column(&connection, "sessions", SCALE_COLUMN)? {
+            if let Err(error) = connection.execute_batch(&format!(
+                "ALTER TABLE sessions ADD COLUMN {SCALE_COLUMN} REAL;"
+            )) {
+                return Err(format!("database_unavailable error={error}"));
+            }
+        }
+        if found < SCHEMA_VERSION {
+            if let Err(error) = connection.pragma_update(None, "user_version", SCHEMA_VERSION) {
+                return Err(format!("database_unavailable error={error}"));
+            }
         }
         Ok(Self { connection })
     }
@@ -91,8 +132,8 @@ impl Store {
             .execute(
                 "INSERT INTO sessions (
                      schema_version, mode, started_at_ms, duration_ms,
-                     hits, misses, accuracy, mean_reaction_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     hits, misses, accuracy, mean_reaction_ms, sensitivity_scale
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     SCHEMA_VERSION,
                     result.mode,
@@ -102,6 +143,7 @@ impl Store {
                     result.misses as i64,
                     result.accuracy.map(f64::from),
                     result.mean_reaction_ms.map(|ms| ms as i64),
+                    result.pixels_per_degree,
                 ],
             )
             .map(|_| Stored::Inserted(self.connection.last_insert_rowid()))
@@ -114,7 +156,7 @@ impl Store {
             .connection
             .prepare(
                 "SELECT schema_version, mode, started_at_ms, duration_ms,
-                        hits, misses, accuracy, mean_reaction_ms
+                        hits, misses, accuracy, mean_reaction_ms, sensitivity_scale
                  FROM sessions ORDER BY id",
             )
             .map_err(|error| format!("session_read_failed error={error}"))?;
@@ -129,6 +171,7 @@ impl Store {
                     misses: row.get::<_, i64>(5)? as u64,
                     accuracy: row.get(6)?,
                     mean_reaction_ms: row.get::<_, Option<i64>>(7)?.map(|ms| ms as u64),
+                    sensitivity_scale: row.get(8)?,
                 })
             })
             .map_err(|error| format!("session_read_failed error={error}"))?;
@@ -148,6 +191,32 @@ pub struct StoredSession {
     pub misses: u64,
     pub accuracy: Option<f64>,
     pub mean_reaction_ms: Option<u64>,
+    /// The session's scale; `None` for a row written before version 2, whose
+    /// geometry is unknown and therefore not comparable.
+    pub sensitivity_scale: Option<f64>,
+}
+
+/// The `user_version` of an open database.
+fn user_version(connection: &Connection) -> Result<i64, String> {
+    connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("database_unavailable error={error}"))
+}
+
+/// Whether a table already has a column.
+fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| format!("database_unavailable error={error}"))?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| format!("database_unavailable error={error}"))?;
+    for name in names {
+        if name.map_err(|error| format!("database_unavailable error={error}"))? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -166,6 +235,8 @@ mod tests {
             },
             mean_reaction_ms: if hits == 0 { None } else { Some(412) },
             duration_ms: 12_500,
+            pixels_per_degree: crate::sensitivity::DEFAULT_PIXELS_PER_DEGREE,
+            scale_limited: false,
         }
     }
 
@@ -193,6 +264,149 @@ mod tests {
         let accuracy = row.accuracy.expect("stored accuracy is present");
         assert!((accuracy - 0.7).abs() < 1e-6, "got {accuracy}");
         assert_eq!(row.mean_reaction_ms, Some(412));
+        assert_eq!(
+            row.sensitivity_scale,
+            Some(crate::sensitivity::DEFAULT_PIXELS_PER_DEGREE)
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_profile_stores_the_default_scale() {
+        let store = Store::in_memory().expect("in-memory store opens");
+        store.record(&record(1, 0)).expect("write succeeds");
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(
+            rows[0].sensitivity_scale,
+            Some(crate::sensitivity::DEFAULT_PIXELS_PER_DEGREE)
+        );
+    }
+
+    #[test]
+    fn a_stored_row_carries_the_session_scale() {
+        let store = Store::in_memory().expect("in-memory store opens");
+        let mut finished = record(2, 1);
+        finished.result.pixels_per_degree = 45.454_545;
+        finished.result.scale_limited = true;
+        store.record(&finished).expect("write succeeds");
+        let rows = store.read_all().expect("read succeeds");
+        let scale = rows[0].sensitivity_scale.expect("the scale is stored");
+        assert!((scale - 45.454_545).abs() < 1e-6);
+    }
+
+    fn temp_database(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("aim-anywhere-store-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("sessions.db")
+    }
+
+    /// Build a database exactly as version 1 left it: the old table, the old
+    /// `user_version`, and one stored session with no scale.
+    fn write_version_1_database(path: &Path) {
+        let connection = Connection::open(path).expect("version-1 database opens");
+        connection
+            .execute_batch(VERSION_1_SCHEMA)
+            .expect("version-1 schema applies");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("version is set");
+        connection
+            .execute(
+                "INSERT INTO sessions (
+                     schema_version, mode, started_at_ms, duration_ms,
+                     hits, misses, accuracy, mean_reaction_ms
+                 ) VALUES (1, 'classic', 1700000000000, 12500, 7, 3, 0.7, 412)",
+                [],
+            )
+            .expect("version-1 row writes");
+    }
+
+    #[test]
+    fn a_version_1_database_is_migrated_and_keeps_its_rows() {
+        let path = temp_database("migrate");
+        write_version_1_database(&path);
+
+        let store = Store::open(&path).expect("the old database migrates");
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows.len(), 1, "no data is lost by the migration");
+        assert_eq!(rows[0].schema_version, 1, "the row keeps its own version");
+        assert_eq!((rows[0].hits, rows[0].misses), (7, 3));
+        assert_eq!(rows[0].mean_reaction_ms, Some(412));
+        assert_eq!(
+            rows[0].sensitivity_scale, None,
+            "a row written before the scale existed has no scale"
+        );
+
+        // The migration also moves the file forward and adds the column.
+        let connection = Connection::open(&path).expect("reopen");
+        assert_eq!(
+            user_version(&connection).expect("version readable"),
+            SCHEMA_VERSION
+        );
+        assert!(has_column(&connection, "sessions", SCALE_COLUMN).expect("columns readable"));
+        drop(connection);
+        drop(store);
+
+        // A second open is a no-op rather than a second migration.
+        let reopened = Store::open(&path).expect("the migrated database reopens");
+        assert_eq!(reopened.read_all().expect("read succeeds").len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent exists"));
+    }
+
+    #[test]
+    fn a_version_1_database_accepts_new_rows_after_migration() {
+        let path = temp_database("migrate-write");
+        write_version_1_database(&path);
+        let store = Store::open(&path).expect("the old database migrates");
+        let mut finished = record(1, 0);
+        finished.result.pixels_per_degree = 45.454_545;
+        assert_eq!(
+            store.record(&finished).expect("write succeeds"),
+            Stored::Inserted(2)
+        );
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].schema_version, SCHEMA_VERSION);
+        assert!(
+            (rows[1].sensitivity_scale.expect("new row has a scale") - 45.454_545).abs() < 1e-6
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent exists"));
+    }
+
+    #[test]
+    fn a_newer_database_is_reported_and_left_untouched() {
+        let path = temp_database("future");
+        // Write the current layout, then simulate a newer build by moving the
+        // version past what this build supports.
+        let store = Store::open(&path).expect("store opens");
+        store.record(&record(1, 0)).expect("write succeeds");
+        drop(store);
+        let connection = Connection::open(&path).expect("reopen");
+        connection
+            .pragma_update(None, "user_version", 99)
+            .expect("version is set");
+        drop(connection);
+
+        let error = Store::open(&path).err().expect("the newer file is refused");
+        assert_eq!(
+            error, "store_version_unsupported found=99 supported=2",
+            "the error names both versions"
+        );
+
+        let connection = Connection::open(&path).expect("reopen");
+        assert_eq!(user_version(&connection).expect("version readable"), 99);
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row
+                    .get::<_, i64>(0))
+                .expect("rows still readable"),
+            1,
+            "the refused file was not written to"
+        );
+        drop(connection);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent exists"));
     }
 
     #[test]

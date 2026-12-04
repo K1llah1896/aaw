@@ -43,6 +43,7 @@ mod real {
 
     use aim_anywhere::geometry::Rect;
     use aim_anywhere::hotkeys;
+    use aim_anywhere::store::Store;
     use aim_anywhere::win::tray::{MENU_EXIT, MENU_TOGGLE_SHOW};
     use aim_anywhere::win::{sys, EventLog};
 
@@ -789,6 +790,7 @@ mod real {
 
         run_without_blur(options, log, checks, work_area)?;
         run_tray_exit(options, checks, work_area)?;
+        run_sensitivity(options, checks, work_area)?;
         Ok(())
     }
 
@@ -968,6 +970,236 @@ mod real {
         let _ = overlay_child.wait_exit(Duration::from_secs(5));
         overlay_child.disarm();
         Ok(())
+    }
+
+    /// What one overlay run reported about its training scale.
+    struct ScaleRun {
+        radius: i64,
+        pixels_per_degree: f64,
+        hud_pixels: i64,
+        hud_sens_hash: u64,
+    }
+
+    /// Fourth run: a configured profile must change the target size and add the
+    /// cm/360° HUD line, removing it must restore the default geometry, and the
+    /// finished session must store the scale it trained at.
+    fn run_sensitivity(options: &Options, checks: &mut Checks, work_area: Rect) -> AnyResult<()> {
+        let scaled_dir = fresh_data_dir("sensitivity-profile");
+        std::fs::write(
+            scaled_dir.join("config.json"),
+            r#"{ "overlay": { "blur": false },
+                 "sensitivity": { "active": "scaled",
+                   "profiles": { "scaled": { "dpi": 1600, "cm_per_360": 60 } } } }"#,
+        )
+        .map_err(|error| format!("cannot write the profile config: {error}"))?;
+        // 60 cm/360° at 1600 DPI is 104.99 px/degree, so Classic's 0.6° target
+        // is 63 px wide instead of the default 42 px.
+        let scaled = run_scale_probe(options, &scaled_dir, "profile", true, checks, work_area)?;
+        // Both runs carry the same `overlay` section with the backdrop off: with
+        // a backdrop the pixels behind the HUD depend on whatever is on the
+        // desktop, so the two cm/360° hashes would differ even if neither
+        // overlay drew a line. A flat panel makes the hash comparison isolate
+        // the line itself.
+        let default_dir = fresh_data_dir("sensitivity-default");
+        std::fs::write(
+            default_dir.join("config.json"),
+            r#"{ "overlay": { "blur": false } }"#,
+        )
+        .map_err(|error| format!("cannot write the default config: {error}"))?;
+        let plain = run_scale_probe(options, &default_dir, "default", false, checks, work_area)?;
+
+        let expected_pixels_per_degree = 104.986_88;
+        match (&scaled, &plain) {
+            (Some(scaled), Some(plain)) => {
+                checks.record(
+                    "profile-scales-target-and-hud",
+                    scaled.radius == 63
+                        && (scaled.pixels_per_degree - expected_pixels_per_degree).abs() < 0.02
+                        && scaled.hud_pixels == plain.hud_pixels
+                        && scaled.hud_sens_hash != plain.hud_sens_hash,
+                    format!(
+                        "profile radius={} px_per_degree={:.2} cm360_hash={:016x} | default radius={} px_per_degree={:.2} cm360_hash={:016x}",
+                        scaled.radius,
+                        scaled.pixels_per_degree,
+                        scaled.hud_sens_hash,
+                        plain.radius,
+                        plain.pixels_per_degree,
+                        plain.hud_sens_hash
+                    ),
+                );
+                checks.record(
+                    "profile-removal-restores-default-geometry",
+                    plain.radius == 42 && (plain.pixels_per_degree - 70.0).abs() < 0.01,
+                    format!(
+                        "radius={} px_per_degree={:.2}",
+                        plain.radius, plain.pixels_per_degree
+                    ),
+                );
+            }
+            _ => {
+                checks.fail(
+                    "profile-scales-target-and-hud",
+                    "a scale run did not finish",
+                );
+                checks.fail(
+                    "profile-removal-restores-default-geometry",
+                    "a scale run did not finish",
+                );
+            }
+        }
+
+        // The session that trained at the scaled geometry stores that geometry.
+        let stored =
+            Store::open(&scaled_dir.join("sessions.db")).and_then(|store| store.read_all());
+        checks.record(
+            "stored-row-carries-session-scale",
+            match &stored {
+                Ok(rows) => rows
+                    .last()
+                    .and_then(|row| row.sensitivity_scale)
+                    .is_some_and(|scale| (scale - expected_pixels_per_degree).abs() < 0.02),
+                Err(_) => false,
+            },
+            match &stored {
+                Ok(rows) => match rows.last() {
+                    Some(row) => format!(
+                        "rows={} sensitivity_scale={:?} hits={} misses={}",
+                        rows.len(),
+                        row.sensitivity_scale,
+                        row.hits,
+                        row.misses
+                    ),
+                    None => "no stored session".to_string(),
+                },
+                Err(error) => error.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Start one overlay, train one hit, and report what its scale produced.
+    fn run_scale_probe(
+        options: &Options,
+        data_dir: &Path,
+        tag: &str,
+        click_a_target: bool,
+        checks: &mut Checks,
+        work_area: Rect,
+    ) -> AnyResult<Option<ScaleRun>> {
+        let log_path = options.log.with_extension(format!("{tag}.log"));
+        let mut log_handle = EventLog::create(&log_path)?;
+        log_handle.event(&format!(
+            "probe_run=scale data_dir={} tag={tag}",
+            data_dir.display()
+        ));
+        let overlay_exe = sibling_executable("aim-anywhere.exe")
+            .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
+        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path, Some(data_dir))?;
+        let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            find_window_by_class(OVERLAY_CLASS)
+        }) else {
+            checks.fail(&format!("scale-run-{tag}"), "overlay window never appeared");
+            return Ok(None);
+        };
+        let Some(tray) = poll_until(Duration::from_secs(5), Duration::from_millis(50), || {
+            find_window_by_class(TRAY_CLASS)
+        }) else {
+            checks.fail(&format!("scale-run-{tag}"), "tray window never appeared");
+            return Ok(None);
+        };
+
+        // Showing through the menu keeps the chord synthesis out of this run:
+        // the scale is the subject, not the shortcut.
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let session_start = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            last_line_of(&read_log(&log_path), "session_start").filter(|_| is_visible(overlay))
+        });
+        let Some(session_start) = session_start else {
+            checks.fail(&format!("scale-run-{tag}"), "the session never started");
+            return Ok(None);
+        };
+        // `pixels_per_degree` is logged with two decimals.
+        let pixels_per_degree = session_start
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("pixels_per_degree=")?.parse::<f64>().ok());
+        let Some(pixels_per_degree) = pixels_per_degree else {
+            checks.fail(
+                &format!("scale-run-{tag}"),
+                format!("no scale in `{session_start}`"),
+            );
+            return Ok(None);
+        };
+        let Some(radius) = wait_for_target(&log_path).map(|(_, _, radius)| i64::from(radius))
+        else {
+            checks.fail(&format!("scale-run-{tag}"), "no target was logged");
+            return Ok(None);
+        };
+
+        // The cm/360° line is identified by the pixels drawn in its rectangle,
+        // so a target sitting on that rectangle would pollute the evidence.
+        // Hits move the target, so click until it is clear of the line.
+        avoid_sensitivity_line(&log_path, overlay, work_area);
+
+        // Let the frame settle so the HUD has its lines, then read the census
+        // instead of guessing at pixels.
+        pump_loop(Duration::from_millis(400));
+        let painted = last_line_of(&read_log(&log_path), "paint_state").unwrap_or_default();
+        let hud_pixels = field_i64(&painted, "hud_pixels=").unwrap_or(0);
+        // The panel is the same rectangle either way, so the extra line is
+        // detected through the hash of that line's pixels, not the pixel count.
+        let hud_sens_hash = painted
+            .split_whitespace()
+            .find_map(|part| {
+                let digits = part.strip_prefix("hud_sens_hash=")?;
+                u64::from_str_radix(digits, 16).ok()
+            })
+            .unwrap_or(0);
+
+        if click_a_target {
+            if let Some((x, y, _)) = wait_for_target(&log_path) {
+                post_click(overlay, (x, y), work_area);
+                pump_loop(Duration::from_millis(300));
+            }
+            // Hiding finalizes and stores the session.
+            post_command(tray, MENU_TOGGLE_SHOW);
+            pump_loop(Duration::from_millis(300));
+        }
+        post_command(tray, MENU_EXIT);
+        let _ = overlay_child.wait_exit(Duration::from_secs(10));
+        overlay_child.disarm();
+        drop(log_handle);
+        Ok(Some(ScaleRun {
+            radius,
+            pixels_per_degree,
+            hud_pixels,
+            hud_sens_hash,
+        }))
+    }
+
+    /// Click away a target that covers the cm/360° line.
+    ///
+    /// The line's evidence is a hash of the pixels in its rectangle, so a target
+    /// drawn over that rectangle changes the hash for the wrong reason. A hit
+    /// re-presents the target elsewhere, which is the cheapest way out.
+    fn avoid_sensitivity_line(log_path: &Path, overlay: HWND, work_area: Rect) {
+        let (left, top, right, bottom) =
+            aim_anywhere::hud::line_region(aim_anywhere::hud::LINE_SENSITIVITY);
+        for _ in 0..6 {
+            let Some((x, y, radius)) = wait_for_target(log_path) else {
+                return;
+            };
+            // The target is in screen coordinates, the line in client ones.
+            let (centre_x, centre_y) = (x - work_area.left, y - work_area.top);
+            let clear = centre_x + radius < left
+                || centre_x - radius > right
+                || centre_y + radius < top
+                || centre_y - radius > bottom;
+            if clear {
+                return;
+            }
+            post_click(overlay, (x, y), work_area);
+            pump_loop(Duration::from_millis(250));
+        }
     }
 
     /// A point inside the work area that is comfortably away from the target.

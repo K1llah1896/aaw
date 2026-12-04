@@ -1,9 +1,5 @@
 //! Overlay geometry: work-area rectangles and circular training targets.
 
-/// Default target radius in physical pixels (see `docs/poc/build.md` for the
-/// DPI policy: the PoC is per-monitor-DPI aware and works in physical pixels).
-pub const DEFAULT_TARGET_RADIUS: i32 = 42;
-
 /// A rectangle in physical screen pixels. `right`/`bottom` are exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {

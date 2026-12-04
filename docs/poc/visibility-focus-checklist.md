@@ -133,7 +133,36 @@ icon survives an Explorer restart.
 
 Result: pass / fail. Notes:
 
-## 11. Known exclusions (do not record as failures)
+## 11. Sensitivity projection
+
+Put one profile into `%LOCALAPPDATA%\aim-anywhere\config.json` (the format and a
+worked example are in `docs/config.md`), then:
+
+1. Start `aim-anywhere.exe` and check the log's `profile_active` line names your
+   profile and carries a `cm_per_360` you recognise.
+2. Show the overlay: confirm the HUD shows a `cm/360` line in the units you
+   expect, and that its text is legible over a bright backdrop, not only over a
+   dark one.
+3. Compare the target with a run without the profile: a profile with a larger
+   `cm/360` (a lower in-game sensitivity) must visibly enlarge the target, and a
+   much smaller one must shrink it, stopping at a small but clickable disc.
+4. Set a deliberately extreme profile (for example `cm_per_360` near `300`):
+   confirm the target stops growing at about a sixth of the work area and the
+   log's `scale_limited reason=maximum` line appears.
+5. Rename `active` to a profile that does not exist: confirm the overlay still
+   starts at the default size and the log says
+   `profile_inactive reason=missing parameter=active`.
+6. Turn "enhance pointer precision" back on and confirm you consider the
+   assumption in `docs/config.md` still true for your setup; the application
+   cannot detect this for you.
+
+Expected: the target's angular size follows the profile, the HUD states the
+derived `cm/360`, an out-of-range scale is clamped and said so, and a broken
+profile falls back to the default geometry instead of refusing to start.
+
+Result: pass / fail. Notes:
+
+## 12. Known exclusions (do not record as failures)
 
 - exclusive-fullscreen games: not supported in this phase;
 - UAC secure desktop, lock screen, and login screen: not supported;
@@ -141,7 +170,7 @@ Result: pass / fail. Notes:
   not supported;
 - Windows 10: not part of this acceptance run.
 
-## 12. Verdict
+## 13. Verdict
 
 - Scenarios passed:
 - Scenarios failed or blocked:

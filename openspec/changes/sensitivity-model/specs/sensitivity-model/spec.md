@@ -16,15 +16,15 @@ aim-down-sights multiplier, and SHALL treat every parameter as user-supplied
 data rather than a value it derives silently.
 
 #### Scenario: Complete profile
-- **WHEN** a profile supplies DPI, in-game sensitivity, yaw, and field of view
-- **THEN** the profile is usable for training and its derived scale is computed from all four
+- **WHEN** a profile supplies DPI, in-game sensitivity and yaw
+- **THEN** the profile is usable for training and its scale is derived from those three, with the field of view reported when the profile also supplies one
 
 #### Scenario: Profile omitted
 - **WHEN** no sensitivity profile is configured
 - **THEN** the system trains at its default scale and reports that no profile is active
 
 #### Scenario: Partial profile
-- **WHEN** a profile omits a parameter required for the conversion
+- **WHEN** a profile omits a parameter its chosen conversion needs, being DPI with in-game sensitivity and yaw, or DPI with an explicit cm/360° value
 - **THEN** the system reports which parameter is missing, trains at the default scale, and does not substitute a guessed value
 
 #### Scenario: Unusable value

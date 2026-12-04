@@ -5,8 +5,6 @@
 //! not use pointer attempts records neither. The session reads the rule from the
 //! mode instead of hardcoding one accounting model for every mode.
 
-use crate::geometry::DEFAULT_TARGET_RADIUS;
-
 /// How a mode turns pointer input into attempt records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttemptAccounting {
@@ -18,12 +16,15 @@ pub enum AttemptAccounting {
 }
 
 /// A training mode descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mode {
     /// Stable identifier used in logs and stored sessions.
     pub name: &'static str,
     pub accounting: AttemptAccounting,
-    pub target_radius: i32,
+    /// Angular size of the target, in degrees of game view. The training scale
+    /// turns it into pixels, so the target subtends the same angle whatever the
+    /// player's sensitivity.
+    pub target_degrees: f64,
 }
 
 impl Mode {
@@ -34,7 +35,7 @@ impl Mode {
             accounting: AttemptAccounting::Pointer {
                 record_misses: true,
             },
-            target_radius: DEFAULT_TARGET_RADIUS,
+            target_degrees: 0.6,
         }
     }
 
@@ -45,7 +46,7 @@ impl Mode {
         Self {
             name: "synthetic",
             accounting: AttemptAccounting::None,
-            target_radius: DEFAULT_TARGET_RADIUS,
+            target_degrees: 0.6,
         }
     }
 }
@@ -64,6 +65,6 @@ mod tests {
                 record_misses: true
             }
         );
-        assert!(mode.target_radius > 0);
+        assert!(mode.target_degrees > 0.0);
     }
 }

@@ -5,7 +5,10 @@
 //! key, or one unusable value never prevents the overlay from starting, and one
 //! bad value does not discard the values that are still valid.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+
+use crate::sensitivity::{ProfileProblem, Scale, SensitivityProfile};
 
 /// Preferences that affect the overlay's appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,14 +23,53 @@ impl Default for OverlaySettings {
     }
 }
 
+/// The sensitivity profile the user selected, and the profiles they defined.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SensitivitySettings {
+    /// Name of the profile to train with; `None` keeps the default scale.
+    pub active: Option<String>,
+    /// Profiles by name, exactly as the file spells them.
+    pub profiles: BTreeMap<String, SensitivityProfile>,
+}
+
+impl SensitivitySettings {
+    /// The scale training runs at, with the reason when no profile is active.
+    ///
+    /// An active name with no matching profile is reported as a missing
+    /// profile rather than silently falling back to another one.
+    pub fn active_scale(&self) -> (Scale, Option<ProfileProblem>) {
+        match self.active.as_deref() {
+            None => (
+                Scale::default_scale(),
+                Some(ProfileProblem::Missing(
+                    crate::sensitivity::Parameter::Active,
+                )),
+            ),
+            Some(name) => match self.profiles.get(name) {
+                None => (
+                    Scale::default_scale(),
+                    Some(ProfileProblem::Missing(
+                        crate::sensitivity::Parameter::Active,
+                    )),
+                ),
+                Some(profile) => match profile.resolve() {
+                    Ok(scale) => (scale, None),
+                    Err(problem) => (Scale::default_scale(), Some(problem)),
+                },
+            },
+        }
+    }
+}
+
 /// All user preferences.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub overlay: OverlaySettings,
+    pub sensitivity: SensitivitySettings,
 }
 
 /// What a load attempt found, plus a diagnostic when something was ignored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Loaded {
     pub settings: Settings,
     /// Why part of the file was ignored, if it was. `None` for a clean load.
@@ -132,9 +174,9 @@ pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
 
 /// Read every known preference, reporting the first key whose value was
 /// unusable so the caller can log it.
-fn from_document(document: &serde_json::Value) -> (Settings, Option<&'static str>) {
+fn from_document(document: &serde_json::Value) -> (Settings, Option<String>) {
     let mut settings = Settings::default();
-    let mut ignored = None;
+    let mut ignored: Option<String> = None;
     match document
         .get("overlay")
         .and_then(|overlay| overlay.get("blur"))
@@ -142,10 +184,69 @@ fn from_document(document: &serde_json::Value) -> (Settings, Option<&'static str
         None => {}
         Some(value) => match value.as_bool() {
             Some(blur) => settings.overlay.blur = blur,
-            None => ignored = Some("overlay.blur"),
+            None => ignored = Some("overlay.blur".to_string()),
         },
     }
+    if let Some(sensitivity) = document.get("sensitivity") {
+        read_sensitivity(sensitivity, &mut settings.sensitivity, &mut ignored);
+    }
     (settings, ignored)
+}
+
+/// Read the `sensitivity` section, ignoring one unusable value at a time.
+fn read_sensitivity(
+    section: &serde_json::Value,
+    settings: &mut SensitivitySettings,
+    ignored: &mut Option<String>,
+) {
+    let Some(section) = section.as_object() else {
+        note_ignored(ignored, "sensitivity".to_string());
+        return;
+    };
+    if let Some(active) = section.get("active") {
+        match active.as_str() {
+            Some(name) => settings.active = Some(name.to_string()),
+            None => note_ignored(ignored, "sensitivity.active".to_string()),
+        }
+    }
+    let Some(profiles) = section.get("profiles") else {
+        return;
+    };
+    let Some(profiles) = profiles.as_object() else {
+        note_ignored(ignored, "sensitivity.profiles".to_string());
+        return;
+    };
+    for (name, value) in profiles {
+        let Some(fields) = value.as_object() else {
+            note_ignored(ignored, format!("sensitivity.profiles.{name}"));
+            continue;
+        };
+        let mut profile = SensitivityProfile::default();
+        for (field, slot) in [
+            ("dpi", &mut profile.dpi),
+            ("game_sensitivity", &mut profile.game_sensitivity),
+            ("yaw", &mut profile.yaw),
+            ("fov", &mut profile.fov),
+            ("cm_per_360", &mut profile.cm_per_360),
+            ("ads_multiplier", &mut profile.ads_multiplier),
+        ] {
+            let Some(value) = fields.get(field) else {
+                continue;
+            };
+            match value.as_f64() {
+                Some(number) => *slot = Some(number),
+                None => note_ignored(ignored, format!("sensitivity.profiles.{name}.{field}")),
+            }
+        }
+        settings.profiles.insert(name.clone(), profile);
+    }
+}
+
+/// Keep the first ignored key: it is the one worth reporting.
+fn note_ignored(ignored: &mut Option<String>, key: String) {
+    if ignored.is_none() {
+        *ignored = Some(key);
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +327,7 @@ mod tests {
             &path,
             &Settings {
                 overlay: OverlaySettings { blur: false },
+                ..Settings::default()
             },
         )
         .expect("write config");
@@ -248,6 +350,7 @@ mod tests {
             &path,
             &Settings {
                 overlay: OverlaySettings { blur: false },
+                ..Settings::default()
             },
         )
         .expect("rewrite config");
@@ -270,6 +373,7 @@ mod tests {
             &path,
             &Settings {
                 overlay: OverlaySettings { blur: false },
+                ..Settings::default()
             },
         )
         .expect("rewrite config");
@@ -291,6 +395,7 @@ mod tests {
             &path,
             &Settings {
                 overlay: OverlaySettings { blur: false },
+                ..Settings::default()
             },
         );
         assert!(result.is_err());
@@ -299,6 +404,152 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&blocker).expect("blocker intact"),
             "occupied"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const BOTH_SECTIONS: &str = r#"{
+        "overlay": { "blur": false },
+        "sensitivity": {
+            "active": "cs2",
+            "profiles": {
+                "cs2": {
+                    "dpi": 1600,
+                    "game_sensitivity": 1.0,
+                    "yaw": 0.022,
+                    "fov": 106.26
+                },
+                "other": { "dpi": 800, "cm_per_360": 30 }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn a_file_holding_both_sections_configures_both() {
+        let settings = from_json(BOTH_SECTIONS);
+        assert!(!settings.overlay.blur);
+        assert_eq!(settings.sensitivity.active.as_deref(), Some("cs2"));
+        assert_eq!(settings.sensitivity.profiles.len(), 2);
+        let (scale, problem) = settings.sensitivity.active_scale();
+        assert!(problem.is_none());
+        assert!((scale.pixels_per_degree - 45.454_545).abs() < 1e-4);
+        assert!((scale.cm_per_360.unwrap() - 25.976).abs() < 1e-2);
+    }
+
+    #[test]
+    fn a_file_holding_only_overlay_leaves_the_profile_unset() {
+        let settings = from_json(r#"{ "overlay": { "blur": false } }"#);
+        assert!(!settings.overlay.blur);
+        assert!(settings.sensitivity.active.is_none());
+        assert!(settings.sensitivity.profiles.is_empty());
+        let (scale, problem) = settings.sensitivity.active_scale();
+        assert_eq!(scale, Scale::default_scale());
+        assert_eq!(
+            problem.map(ProfileProblem::event),
+            Some("profile_inactive reason=missing parameter=active".to_string())
+        );
+    }
+
+    #[test]
+    fn an_absent_file_keeps_the_default_scale() {
+        let dir = temp_dir("absent-profile");
+        let loaded = load(&dir.join("config.json"));
+        assert!(loaded.problem.is_none());
+        assert_eq!(
+            loaded.settings.sensitivity.active_scale().0,
+            Scale::default_scale()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_active_profile_is_resolved_and_a_broken_one_falls_back() {
+        let mut settings = from_json(BOTH_SECTIONS);
+        assert_eq!(settings.sensitivity.active.as_deref(), Some("cs2"));
+        assert_eq!(
+            settings.sensitivity.profiles["other"].cm_per_360,
+            Some(30.0)
+        );
+
+        // An unknown name is reported, not silently replaced by another profile.
+        settings.sensitivity.active = Some("missing".to_string());
+        let (scale, problem) = settings.sensitivity.active_scale();
+        assert_eq!(scale, Scale::default_scale());
+        assert_eq!(
+            problem.map(ProfileProblem::event),
+            Some("profile_inactive reason=missing parameter=active".to_string())
+        );
+
+        // An incomplete profile names the parameter that stops it.
+        settings.sensitivity.active = Some("cs2".to_string());
+        settings.sensitivity.profiles.get_mut("cs2").unwrap().yaw = None;
+        let (scale, problem) = settings.sensitivity.active_scale();
+        assert_eq!(scale, Scale::default_scale());
+        assert_eq!(
+            problem.map(ProfileProblem::event),
+            Some("profile_inactive reason=missing parameter=yaw".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unusable_profile_value_is_reported_by_its_key() {
+        let dir = temp_dir("profile-ignored");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{ "sensitivity": { "active": "cs2", "profiles": { "cs2": { "dpi": 1600, "yaw": "fast" } } } }"#,
+        )
+        .expect("write config");
+        let loaded = load(&path);
+        assert_eq!(
+            loaded.problem.as_deref(),
+            Some("settings_value_ignored key=sensitivity.profiles.cs2.yaw")
+        );
+        // The usable value still applied; only the unusable one was dropped.
+        assert_eq!(
+            loaded.settings.sensitivity.profiles["cs2"].dpi,
+            Some(1600.0)
+        );
+        assert_eq!(loaded.settings.sensitivity.profiles["cs2"].yaw, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_malformed_sensitivity_section_is_ignored_as_a_whole() {
+        let settings = from_json(r#"{ "sensitivity": 7 }"#);
+        assert_eq!(settings, Settings::default());
+        let settings = from_json(r#"{ "sensitivity": { "profiles": 7 } }"#);
+        assert_eq!(settings, Settings::default());
+        let settings = from_json(r#"{ "sensitivity": { "profiles": { "cs2": 7 } } }"#);
+        assert!(settings.sensitivity.profiles.is_empty());
+    }
+
+    #[test]
+    fn saving_a_preference_keeps_the_sensitivity_section() {
+        let dir = temp_dir("save-keeps-profile");
+        let path = dir.join("config.json");
+        std::fs::write(&path, BOTH_SECTIONS).expect("write config");
+        save(
+            &path,
+            &Settings {
+                overlay: OverlaySettings { blur: true },
+                ..Settings::default()
+            },
+        )
+        .expect("rewrite config");
+        let loaded = load(&path);
+        assert!(loaded.settings.overlay.blur);
+        assert_eq!(loaded.settings.sensitivity.active.as_deref(), Some("cs2"));
+        assert!(
+            (loaded
+                .settings
+                .sensitivity
+                .active_scale()
+                .0
+                .pixels_per_degree
+                - 45.454_545)
+                .abs()
+                < 1e-4
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

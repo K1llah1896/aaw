@@ -135,10 +135,14 @@ Useful lines:
 | `tray_installed` / `tray_failed stage=window\|icon` | notification icon registered (or why not) |
 | `tray_reinstalled reason=taskbar_created` | Explorer restarted; the icon was re-added |
 | `command source=hotkey\|tray name=…` | a shortcut or a tray item was applied |
-| `session_start …` / `target x=… y=… r=…` | a session began and where its first target is |
+| `session_start … cm_per_360=… pixels_per_degree=… target_degrees=…` | a session began, at which scale, and where its first target is |
+| `target x=… y=… r=…` | the current target; `r` is the scale-derived radius |
+| `profile_active name=… cm_per_360=… pixels_per_degree=… screen_degrees=… view_fraction=…` | the configured sensitivity profile resolved |
+| `profile_inactive reason=missing\|unusable parameter=…` | no usable profile; the built-in 70 px/degree scale is in effect |
+| `scale_limited reason=minimum\|maximum pixels_per_degree=… radius=…` | a bound clamped the radius the scale asked for |
 | `hit …` / `miss …` | click bookkeeping for the current session |
 | `pause reason=shortcut\|foreground` | why capture stopped |
-| `paint_state … nonzero_pixels=…` | the layered surface actually holds pixels |
+| `paint_state … nonzero_pixels=… hud_hash=… hud_sens_hash=…` | the layered surface actually holds pixels; the two hashes cover the hit/accuracy lines and the cm/360° line separately |
 | `backdrop_captured … elapsed_ms=…` | the desktop snapshot behind the targets was taken and blurred |
 | `settings_written blur=… path=…` | the tray toggle changed the stored preference |
 | `session_end mode=… hits=… misses=… stored=…` | a session ended and whether it reached the database |
@@ -162,13 +166,24 @@ target\release\poc-verify.exe --log C:\Users\<you>\AppData\Local\Temp\poc-probe.
 The probe creates an ordinary top-level window, makes it foreground, starts the
 overlay, drives it through the shortcuts, and checks visibility, focus, pointer
 routing, session metrics, the backdrop, the tray and both exit paths. It exits
-`0` only when every check passes (currently 58).
+`0` only when every check passes (currently 61).
+
+One run of the probe covers several overlays: the base scenario, one without the
+backdrop, one driven and exited through the tray, and one pair that trains at a
+configured sensitivity profile and then at the default scale. That pair runs with
+the backdrop off deliberately: the cm/360° line is identified by hashing its
+pixels, and a backdrop would make two runs hash differently for reasons that have
+nothing to do with the line. The last pair also
+reads the throwaway `sessions.db` back, so a stored row is checked for the scale
+it recorded rather than for a claim about it.
 
 Tray actions are not clicked: the probe finds the `aim-anywhere-tray` window and
 posts `WM_COMMAND` with the menu id, which is exactly what `TrackPopupMenu` would
 post. It also starts a second instance to prove the single-instance mutex, and
 runs one session in a throwaway `AIM_ANYWHERE_DATA_DIR` so an Exit check can
-confirm the session is stored before the process goes away.
+confirm the session is stored before the process goes away. The sensitivity runs
+write their own `config.json` into throwaway directories, so the machine's real
+profile is neither read nor written.
 
 Options:
 

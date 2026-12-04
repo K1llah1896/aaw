@@ -356,6 +356,107 @@ restart:
 - The message box for a second instance was observed by the probe only in
   headless mode (suppressed), not as a dialog a human dismisses.
 
+## Sensitivity projection
+
+### What changed
+
+A `sensitivity` section in `config.json` names one active profile, and that
+profile's scale now drives the geometry: the target radius and the minimum
+separation between targets both come from `target_degrees x pixels_per_degree`.
+The HUD gains a `cm/360` line while a profile is active, the stored row gains the
+scale it trained at, and the database moves to schema version 2 with an in-place
+migration. No pointer gain, cursor visibility or injected input changed: the
+scale is a drawing transform, never an input transform, so a click at
+screen position *p* is still scored at *p*.
+
+### Automated evidence
+
+`poc-verify.exe` now runs 61 checks and passes all of them
+(`probe summary passed=61 failed=0`). The three added for this phase, with their
+recorded detail from the release build:
+
+| Check | Detail |
+| --- | --- |
+| `profile-scales-target-and-hud` | `profile radius=63 px_per_degree=104.99 cm360_hash=f1db58e5f4e6a66c` vs `default radius=42 px_per_degree=70.00 cm360_hash=a861a3aa094b8b3c` |
+| `profile-removal-restores-default-geometry` | `radius=42 px_per_degree=70.00` |
+| `stored-row-carries-session-scale` | `rows=1 sensitivity_scale=Some(104.98687664041995) hits=1 misses=0` |
+
+The pair is two overlays, each in its own throwaway data directory: one whose
+`config.json` holds `{"dpi": 1600, "cm_per_360": 60}`, one with the built-in
+scale. Both run with `overlay.blur` off, and the `cm/360` line is identified by
+hashing the pixels in its rectangle rather than by counting HUD pixels.
+
+Two false signals had to be removed before that comparison meant anything, and
+both are worth recording because each one looked like a pass:
+
+- **Pixel counts cannot see a line.** The HUD panel covers the same rectangle
+  whether it holds three lines or four, so `hud_pixels=42656` in both runs. The
+  first version of this check compared pixel counts and failed for that reason;
+  the `hud_sens_hash` field exists because of it.
+- **A backdrop makes any two frames differ.** With the blur on, the pixels behind
+  the panel come from whatever is on the desktop, so two runs hash differently
+  even if neither drew a line. Turning the backdrop off for this pair makes the
+  panel a constant colour, and the hash then isolates the drawn glyphs.
+- **A target can sit on the line.** Targets are placed anywhere in the work area,
+  including over the HUD, and one landing on the cm/360° rectangle changed that
+  region's hash for the wrong reason — it produced three different "profile"
+  hashes over consecutive runs before this was noticed. The probe now clicks the
+  target away from the line first, since a hit re-presents it elsewhere.
+
+With all three removed the numbers are stable: four runs — two release, one
+release repeat, one debug — report `cm360_hash=7e25c70724310713` for the profile
+and `cm360_hash=50f7af806c68e045` for the default, and the debug and release
+builds agree digit for digit. That is what makes the difference evidence of the
+line rather than of the desktop.
+
+The stored row is read back with the library's own store, not scraped from the
+log: `104.98687664041995` is what `60 cm/360° at 1600 DPI` works out to, and it
+is the value a later session can be compared against.
+
+### The documented example, on the machine
+
+`docs/config.md` carries a hand-worked example (1600 DPI, sensitivity `1.0`,
+`yaw = 0.022`, FOV `106.26`) with the line it predicts. Starting the release
+build with exactly that `config.json` and a throwaway
+`AIM_ANYWHERE_DATA_DIR` produced:
+
+```
+t=2 start pid=23848
+t=5 settings blur=1 path=C:\Users\Public\aw-sens\config.json
+t=44 profile_active name=cs2 cm_per_360=26.0 pixels_per_degree=45.45 screen_degrees=56.3 view_fraction=0.53
+```
+
+which is byte-for-byte the line the document predicts, from the numbers it shows
+the arithmetic for.
+
+The clamp path was run the same way, with `cm_per_360` set to `300`:
+
+```
+t=48 profile_active name=wide cm_per_360=300.0 pixels_per_degree=524.93 screen_degrees=4.9 view_fraction=none
+t=55 scale_limited reason=maximum pixels_per_degree=524.93 radius=172
+```
+
+`0.6° x 524.93 = 315 px` is wider than one sixth of the 1032 px work area, so the
+radius is clamped to `172` and the clamp is logged rather than silently applied.
+The same run shows `view_fraction=none`: the profile states no FOV, so the
+fraction of the view the screen covers is not known and is reported as unknown
+rather than guessed.
+
+### Not covered
+
+- No human has looked at the `cm/360` line on screen. The evidence is the hash of
+  the drawn pixels, which proves something was drawn but not that the reader can
+  read it; a legibility check belongs in
+  `docs/poc/visibility-focus-checklist.md`.
+- The `1 count = 1 pixel` mapping assumes the default Windows pointer speed with
+  "enhance pointer precision" off. Neither is verified here, and the application
+  cannot read the correct value: a profile entered on another setting is wrong by
+  that factor.
+- Mixed-DPI monitors remain unverified; the layout is in physical pixels, so the
+  derived `screen_degrees` is only as right as the work area it is given.
+- The migration is tested against a constructed version-1 database, not against a
+  copy of one produced by the previous release build.
+
 ## Known limitations observed
 
 - Packaged Store applications (Notepad on Windows 11) do not expose their window
@@ -383,7 +484,7 @@ restart:
 
 ## Verdict
 
-Go for the Classic training phase (implemented; see the section above). The named browser (Chrome) and editor (Zed)
+Go for the Classic training phase and the sensitivity projection (both implemented; see the sections above). The named browser (Chrome) and editor (Zed)
 confirmation is recorded above: the overlay appears above both, takes no focus,
 and keeps their focused child window focused across hide and show. The behaviour the
 product depends on — a transparent, topmost, non-activating overlay whose

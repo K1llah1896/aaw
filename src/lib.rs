@@ -6,9 +6,11 @@
 pub mod blur;
 pub mod geometry;
 pub mod hotkeys;
+pub mod hud;
 pub mod mode;
 pub mod paths;
 pub mod placement;
+pub mod sensitivity;
 pub mod session;
 pub mod settings;
 pub mod store;

@@ -46,8 +46,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::geometry::{Circle, Rect};
+use crate::hud;
 use crate::mode::Mode;
 use crate::paths;
+use crate::sensitivity::Scale;
 use crate::session::{Attempt, Phase, Session};
 use crate::settings;
 use crate::store::{SessionRecord, Store, Stored};
@@ -82,14 +84,6 @@ const BACKDROP_SCALE: i32 = 4;
 const BACKDROP_BLUR_RADIUS: i32 = 10;
 const BACKDROP_BLUR_PASSES: usize = 3;
 
-/// HUD panel in surface coordinates, relative to the work area.
-const HUD_X: i32 = 24;
-const HUD_Y: i32 = 24;
-const HUD_WIDTH: i32 = 248;
-const HUD_HEIGHT: i32 = 132;
-const HUD_FONT_HEIGHT: i32 = 22;
-const HUD_LINE: i32 = 32;
-
 const EVENT_MIN_FOREGROUND: u32 = 0x0003;
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -99,6 +93,10 @@ struct App {
     hwnd: HWND,
     work_area: Rect,
     session: Session,
+    /// The scale the session was created with, kept for the log and the HUD.
+    scale: Scale,
+    /// Name of the profile behind that scale, or `none` for the default.
+    profile_name: String,
     surface: Surface,
     text_surface: Surface,
     hud_font: HFONT,
@@ -215,6 +213,26 @@ pub fn run() -> AnyResult<()> {
         "work_area left={} top={} right={} bottom={}",
         work_area.left, work_area.top, work_area.right, work_area.bottom
     ));
+    // The scale depends on the work area (the screen spans some number of
+    // degrees), so its line comes after the work area is known.
+    // A profile that resolves names itself; anything else is reported as the
+    // default, so `session_start` never claims a profile it did not use.
+    let (scale, problem) = settings.sensitivity.active_scale();
+    let profile_name = match problem {
+        Some(problem) => {
+            log.event(&problem.event());
+            "none".to_string()
+        }
+        None => {
+            let name = settings
+                .sensitivity
+                .active
+                .clone()
+                .unwrap_or_else(|| "none".to_string());
+            log.event(&scale.active_event(&name, work_area.width()));
+            name
+        }
+    };
 
     let hwnd = create_overlay_window(instance, work_area)?;
     log.event(&format!("hwnd={}", hwnd.0 as usize));
@@ -227,12 +245,21 @@ pub fn run() -> AnyResult<()> {
 
     let surface = Surface::new(work_area.width(), work_area.height())?;
     let text_surface = Surface::new(work_area.width(), work_area.height())?;
-    let hud_font = create_font(HUD_FONT_HEIGHT)?;
+    let hud_font = create_font(hud::HUD_FONT_HEIGHT)?;
+
+    // The profile itself was reported right after the work area was read; what
+    // is decided here is the geometry the scale produces.
+    let session = Session::new(Mode::classic(), scale, work_area, seed());
+    if let Some(limited) = session.geometry().limit_event(scale.pixels_per_degree) {
+        log.event(&limited);
+    }
 
     APP.set(Mutex::new(App {
         hwnd,
         work_area,
-        session: Session::new(Mode::classic(), work_area, seed()),
+        session,
+        scale,
+        profile_name,
         surface,
         text_surface,
         hud_font,
@@ -782,6 +809,7 @@ fn apply(app: &mut App, command: Command) {
                         overlay: settings::OverlaySettings {
                             blur: app.blur_enabled,
                         },
+                        ..settings::Settings::default()
                     };
                     match settings::save(&path, &settings) {
                         Ok(()) => app.log.event(&format!(
@@ -854,9 +882,18 @@ impl App {
         }
         self.started_at_ms = unix_ms();
         self.backdrop = None;
+        let cm_per_360 = self
+            .scale
+            .cm_per_360
+            .map(|value| format!("{value:.1}"))
+            .unwrap_or_else(|| "none".to_string());
         self.log.event(&format!(
-            "session_start started_at_ms={} blur={}",
-            self.started_at_ms, self.blur_enabled as u8
+            "session_start started_at_ms={} blur={} profile={} cm_per_360={cm_per_360} pixels_per_degree={:.2} target_degrees={}",
+            self.started_at_ms,
+            self.blur_enabled as u8,
+            self.profile_name,
+            self.scale.pixels_per_degree,
+            self.session.mode().target_degrees
         ));
         self.log_target();
     }
@@ -1006,13 +1043,17 @@ impl App {
     }
 
     fn paint_hud(&mut self) {
-        let (hits, accuracy, elapsed, paused) = {
-            let hud = self.session.hud(self.now_ms());
-            (hud.hits, hud.accuracy, hud.elapsed_ms, hud.paused)
-        };
+        let values = self.session.hud(self.now_ms());
+        let (hits, accuracy, elapsed, cm_per_360, paused) = (
+            values.hits,
+            values.accuracy,
+            values.elapsed_ms,
+            values.cm_per_360,
+            values.paused,
+        );
         // A dark panel keeps the readout legible over any backdrop.
-        for y in HUD_Y..(HUD_Y + HUD_HEIGHT) {
-            for x in HUD_X..(HUD_X + HUD_WIDTH) {
+        for y in hud::HUD_Y..(hud::HUD_Y + hud::HUD_HEIGHT) {
+            for x in hud::HUD_X..(hud::HUD_X + hud::HUD_WIDTH) {
                 let index = (y as usize) * (self.surface.width as usize) + (x as usize);
                 if index < self.surface.canvas_len() {
                     blend_over(&mut self.surface.canvas()[index], 0.45, 12, 14, 18);
@@ -1024,20 +1065,26 @@ impl App {
             None => "-".to_string(),
         };
         let elapsed = format!("{}:{:02}", elapsed / 60_000, (elapsed / 1_000) % 60);
-        let lines = [
+        let mut lines = vec![
             format!("HITS {hits}"),
             format!("ACC {accuracy}"),
             format!("TIME {elapsed}"),
         ];
+        // Only a profile knows the physical distance, so the line exists only
+        // when one is active rather than showing a made-up figure.
+        if let Some(cm_per_360) = cm_per_360 {
+            lines.push(format!("{cm_per_360:.1} cm/360"));
+        }
         for (line, text) in lines.iter().enumerate() {
-            let y = HUD_Y + 8 + HUD_LINE * line as i32;
-            self.draw_text(text, HUD_X + 14, y, COLOR_HUD, 1.0);
+            let offset = hud::HUD_X + 14;
+            let y = hud::line_top(line as i32);
+            self.draw_text(text, offset, y, COLOR_HUD, 1.0);
         }
         if paused {
             self.draw_text(
                 "PAUSED",
-                HUD_X + 14,
-                HUD_Y + 8 + HUD_LINE * 3,
+                hud::HUD_X + 14,
+                hud::line_top(hud::LINE_PAUSED),
                 COLOR_HUD_PAUSED,
                 1.0,
             );
@@ -1050,7 +1097,7 @@ impl App {
     /// without this step.
     fn draw_text(&mut self, text: &str, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
         let width = 220;
-        let height = HUD_FONT_HEIGHT + 8;
+        let height = hud::HUD_FONT_HEIGHT + 8;
         if x < 0
             || y < 0
             || x + width > self.text_surface.width
@@ -1168,36 +1215,37 @@ impl App {
             let _ = GetWindowRect(self.hwnd, &mut rect);
         }
         let (surface_width, surface_height) = (self.surface.width, self.surface.height);
+        let hud_sens_hash = self.sensitivity_hash();
         let (visible, capturing, paused) = (
             self.visible() as u8,
             self.capturing() as u8,
             self.paused() as u8,
         );
         self.log.event(&format!(
-            "paint_state visible={visible} capturing={capturing} paused={paused} nonzero_pixels={nonzero} target_pixels={target_pixels} backdrop_pixels={backdrop_pixels} hud_pixels={hud_pixels} hud_hash={hud_hash:016x} rect={},{},{},{} surface={surface_width}x{surface_height}",
+            "paint_state visible={visible} capturing={capturing} paused={paused} nonzero_pixels={nonzero} target_pixels={target_pixels} backdrop_pixels={backdrop_pixels} hud_pixels={hud_pixels} hud_hash={hud_hash:016x} hud_sens_hash={hud_sens_hash:016x} rect={},{},{},{} surface={surface_width}x{surface_height}",
             rect.left, rect.top, rect.right, rect.bottom
         ));
     }
 
     /// FNV-1a over the hit and accuracy lines of the HUD, used as paint
-    /// evidence by the probe. The elapsed-time line is excluded on purpose: it
-    /// changes every frame, so including it would hide a stale counter.
+    /// evidence by the probe. `crate::hud::hashed_region` decides what counts:
+    /// the elapsed-time line changes every frame and the sensitivity line can
+    /// exist or not, so neither may feed an "unchanged" verdict.
     fn hud_hash(&mut self) -> u64 {
         let width = self.surface.width as usize;
-        let canvas = self.surface.canvas();
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let top = HUD_Y + 8;
-        let bottom = top + HUD_LINE * 2;
-        for y in top..bottom {
-            for x in HUD_X..(HUD_X + HUD_WIDTH) {
-                let pixel = canvas[(y as usize) * width + (x as usize)];
-                for byte in pixel.to_le_bytes() {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-            }
-        }
-        hash
+        crate::hud::region_hash(self.surface.canvas(), width, crate::hud::hashed_region())
+    }
+
+    /// The pixels of the cm/360° line, hashed separately from the hit/accuracy
+    /// evidence: that line exists only when a profile is active, so folding it
+    /// into `hud_hash` would make two runs incomparable.
+    fn sensitivity_hash(&mut self) -> u64 {
+        let width = self.surface.width as usize;
+        crate::hud::region_hash(
+            self.surface.canvas(),
+            width,
+            crate::hud::line_region(crate::hud::LINE_SENSITIVITY),
+        )
     }
 
     /// Count painted pixels by region so the probe can tell the target, the
@@ -1217,8 +1265,8 @@ impl App {
             nonzero += 1;
             let x = (index % width) as i32;
             let y = (index / width) as i32;
-            let in_hud =
-                (HUD_X..HUD_X + HUD_WIDTH).contains(&x) && (HUD_Y..HUD_Y + HUD_HEIGHT).contains(&y);
+            let in_hud = (hud::HUD_X..hud::HUD_X + hud::HUD_WIDTH).contains(&x)
+                && (hud::HUD_Y..hud::HUD_Y + hud::HUD_HEIGHT).contains(&y);
             if in_hud {
                 hud_pixels += 1;
             } else if let Some(target) = target {

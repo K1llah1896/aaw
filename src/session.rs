@@ -7,7 +7,8 @@
 
 use crate::geometry::{Circle, Rect};
 use crate::mode::{AttemptAccounting, Mode};
-use crate::placement::Placement;
+use crate::placement::{target_geometry, Placement, TargetGeometry};
+use crate::sensitivity::Scale;
 
 /// Where a session is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,11 @@ pub struct SessionResult {
     pub mean_reaction_ms: Option<u64>,
     /// Capturing time only: paused periods are excluded.
     pub duration_ms: u64,
+    /// Desktop pixels per degree the session trained at; `None` results from
+    /// earlier builds stored this as nothing.
+    pub pixels_per_degree: f64,
+    /// Set when a bound clamped the target the scale asked for.
+    pub scale_limited: bool,
 }
 
 impl SessionResult {
@@ -60,6 +66,8 @@ pub struct HudValues {
     pub hits: u64,
     pub accuracy: Option<f32>,
     pub elapsed_ms: u64,
+    /// Physical cm for a full turn; `None` when no profile is active.
+    pub cm_per_360: Option<f64>,
     pub paused: bool,
 }
 
@@ -67,6 +75,9 @@ pub struct HudValues {
 #[derive(Clone, Debug)]
 pub struct Session {
     mode: Mode,
+    /// Fixed for the session's whole life: the HUD, the stored row and the
+    /// layout must all describe the same geometry.
+    scale: Scale,
     placement: Placement,
     phase: Phase,
     target: Option<Circle>,
@@ -83,10 +94,14 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(mode: Mode, work_area: Rect, seed: u64) -> Self {
+    /// Start a session at one scale. The scale is resolved once, here, so it
+    /// cannot change under a running session.
+    pub fn new(mode: Mode, scale: Scale, work_area: Rect, seed: u64) -> Self {
+        let geometry = target_geometry(mode.target_degrees, scale.pixels_per_degree, work_area);
         Self {
-            placement: Placement::new(work_area, mode.target_radius, seed),
+            placement: Placement::new(work_area, geometry, seed),
             mode,
+            scale,
             phase: Phase::Idle,
             target: None,
             hits: 0,
@@ -105,6 +120,21 @@ impl Session {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The scale this session trains at.
+    pub fn scale(&self) -> Scale {
+        self.scale
+    }
+
+    /// The radius and separation the scale produced.
+    pub fn geometry(&self) -> TargetGeometry {
+        self.placement.geometry()
+    }
+
+    /// Target radius in physical pixels.
+    pub fn radius(&self) -> i32 {
+        self.placement.radius()
     }
 
     pub fn target(&self) -> Option<Circle> {
@@ -133,6 +163,7 @@ impl Session {
             hits: self.hits,
             accuracy: self.accuracy(),
             elapsed_ms: self.elapsed_ms(now_ms),
+            cm_per_360: self.scale.cm_per_360,
             paused: self.phase == Phase::Paused,
         }
     }
@@ -236,6 +267,8 @@ impl Session {
             accuracy: self.accuracy(),
             mean_reaction_ms: self.reaction_total_ms.checked_div(self.reaction_samples),
             duration_ms: self.elapsed_ms(now_ms),
+            pixels_per_degree: self.scale.pixels_per_degree,
+            scale_limited: self.geometry().limited.is_some(),
         }
     }
 
@@ -255,7 +288,7 @@ mod tests {
     }
 
     fn session() -> Session {
-        Session::new(Mode::classic(), work_area(), 42)
+        Session::new(Mode::classic(), Scale::default_scale(), work_area(), 42)
     }
 
     #[test]
@@ -383,7 +416,12 @@ mod tests {
 
     #[test]
     fn a_mode_without_pointer_attempts_records_neither_hits_nor_misses() {
-        let mut session = Session::new(Mode::synthetic_without_pointer_attempts(), work_area(), 42);
+        let mut session = Session::new(
+            Mode::synthetic_without_pointer_attempts(),
+            Scale::default_scale(),
+            work_area(),
+            42,
+        );
         session.show(0);
         let target = session.target().unwrap();
         assert_eq!(session.click(100, target.x, target.y), Attempt::Unaccounted);
@@ -421,7 +459,12 @@ mod tests {
     #[test]
     fn hud_reflects_session_state() {
         let mode = Mode::classic();
-        let mut session = Session::new(mode, Rect::from_size(0, 0, 1000, 800), 7);
+        let mut session = Session::new(
+            mode,
+            Scale::default_scale(),
+            Rect::from_size(0, 0, 1000, 800),
+            7,
+        );
         session.show(1_000);
         let target = session.target().expect("a target is presented on show");
         session.click(1_100, target.x, target.y);
@@ -433,5 +476,74 @@ mod tests {
         // Paused time is excluded from the elapsed capturing duration.
         assert_eq!(hud.elapsed_ms, 300);
         assert!(hud.paused);
+        assert_eq!(hud.cm_per_360, None, "no profile means no cm/360° line");
     }
+
+    fn profile_scale(cm_per_360: f64, dpi: f64) -> Scale {
+        use crate::sensitivity::SensitivityProfile;
+        SensitivityProfile {
+            dpi: Some(dpi),
+            cm_per_360: Some(cm_per_360),
+            ..SensitivityProfile::default()
+        }
+        .resolve()
+        .expect("a direct profile resolves")
+    }
+
+    #[test]
+    fn a_session_reports_the_scale_it_was_created_with() {
+        let scale = profile_scale(26.0, 1600.0);
+        let mut session = Session::new(Mode::classic(), scale, work_area(), 11);
+        assert_eq!(session.scale(), scale);
+        session.show(0);
+        let result = session.hide(1_000).unwrap();
+        assert_eq!(result.pixels_per_degree, scale.pixels_per_degree);
+        assert!(!result.scale_limited);
+    }
+
+    #[test]
+    fn the_hud_reports_cm_per_360_only_when_a_profile_is_active() {
+        let scale = profile_scale(26.0, 1600.0);
+        let mut session = Session::new(Mode::classic(), scale, work_area(), 11);
+        session.show(0);
+        let hud = session.hud(500);
+        assert_eq!(hud.cm_per_360, Some(26.0));
+    }
+
+    #[test]
+    fn hit_geometry_follows_the_scaled_radius() {
+        // 60 cm/360° at 1600 DPI is 104.9 px/degree, so Classic's 0.6° target
+        // becomes 63 px wide instead of the default 42 px: a click 50 px from
+        // the centre is a hit at this scale and a miss at the default one.
+        let scale = profile_scale(60.0, 1600.0);
+        let mut scaled = Session::new(Mode::classic(), scale, work_area(), 3);
+        let mut default = Session::new(Mode::classic(), Scale::default_scale(), work_area(), 3);
+        assert_eq!(default.radius(), 42);
+        assert_eq!(scaled.radius(), 63);
+        assert!(scaled.radius() > default.radius());
+        scaled.show(0);
+        default.show(0);
+        let target = scaled.target().unwrap();
+        let offset = 50;
+        assert_eq!(scaled.click(100, target.x + offset, target.y), Attempt::Hit);
+        let target = default.target().unwrap();
+        assert_eq!(
+            default.click(100, target.x + offset, target.y),
+            Attempt::Miss
+        );
+    }
+
+    #[test]
+    fn an_extreme_profile_sets_the_clamp_flag_and_keeps_training_usable() {
+        let scale = profile_scale(0.5, 3200.0);
+        let mut session = Session::new(Mode::classic(), scale, work_area(), 5);
+        assert_eq!(session.radius(), MIN_TEST_RADIUS);
+        assert!(session.geometry().limited.is_some());
+        session.show(0);
+        let result = session.hide(1_000).unwrap();
+        assert!(result.scale_limited);
+    }
+
+    /// Mirrors `MIN_TARGET_RADIUS` so the assertion names the bound it checks.
+    const MIN_TEST_RADIUS: i32 = crate::placement::MIN_TARGET_RADIUS;
 }
