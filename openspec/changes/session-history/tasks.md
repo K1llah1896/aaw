@@ -39,7 +39,7 @@
 - [x] 5.1 Add the history and export rows to the log-line table and the tray-menu table in `docs/poc/build.md`, with the new check count, and verify every line the build can emit appears in the table
 - [x] 5.2 Add a "Reviewing the history" section to `docs/poc/visibility-focus-checklist.md` covering opening the list mid-session, the three empty states, export, and the read-only promise, and verify the numbered sections stay in order
 - [x] 5.3 Record the change in `docs/poc/windows-11-acceptance-record.md` with the automated evidence table, the defect found, the known DST limitation and an updated verdict, and verify the section lists every check the probe prints
-- [ ] 5.4 Verify `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and the `x86_64-pc-windows-gnu` build on the host and that the CI run for the pushed commit is green
+- [x] 5.4 Verify `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and the `x86_64-pc-windows-gnu` build on the host and that the CI run for the pushed commit is green (run `47308526970`: `logic` and `windows x64 build` both success)
 
 ## Workflow follow-up
 
