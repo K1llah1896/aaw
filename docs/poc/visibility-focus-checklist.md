@@ -17,6 +17,7 @@ and feels.
 | OS build (`winver`) | |
 | Monitor count and layout | |
 | Resolution and scaling per monitor | |
+| Which monitor is second (device name, work area) | |
 | Foreground application in steps 3-6 (browser) | |
 | Foreground application in steps 3-6 (editor) | |
 | Overlay binary (path, build profile, date) | |
@@ -162,15 +163,71 @@ profile falls back to the default geometry instead of refusing to start.
 
 Result: pass / fail. Notes:
 
-## 12. Known exclusions (do not record as failures)
+## 12. Multiple monitors and scaling
+
+This step needs two monitors. Run it once with both at the same scaling factor
+and once with the two at different factors (Windows Settings → System → Display
+→ Scale, per monitor). Note the factor you used; a 100% monitor next to a 150%
+monitor is the interesting case.
+
+1. Drag a window with focus to the second monitor, leave it focused, and press
+   `Ctrl+Alt+Shift+A`. The overlay must appear on that monitor, not on the
+   primary one. The log's `monitor_chosen` line must name that monitor's device,
+   and `display_changed` should not appear at all.
+2. Move the focused window to the primary monitor and press the shortcut again:
+   the overlay must move with it.
+3. Close every foreground window (show the desktop), then press the shortcut:
+   the overlay must land on the monitor under the pointer, or on the primary one
+   when the pointer sits on neither.
+4. On the second monitor, click a target and confirm the hit is recorded
+   (`hit x=… y=… hits=…`). On a monitor left of the primary one the coordinates
+   are negative; the click must still count.
+5. Compare target size with the same profile on both monitors when their scaling
+   factors differ: the target must be physically similar in angle, which means
+   it is drawn with more pixels on the higher-DPI monitor. The log's
+   `effective_pixels_per_degree` must be `pixels_per_degree x dpi / 96`.
+6. While the overlay is showing, change the second monitor's scaling factor in
+   Windows Settings, or change its resolution. The overlay must stay usable and
+   land on a real work area; the log must show `display_change_seen` and
+   `display_changed` with `session=ended` or `session=restarted` when the scale
+   changed and `session=kept`/`idle` when it did not. The previous session must
+   have been stored (`session_end … stored=inserted`).
+7. Unplug or disable the second monitor while the overlay is showing on it. The
+   overlay must move to a remaining monitor rather than stay on a work area that
+   no longer exists. Reconnect it and repeat step 1.
+8. Open the database (`%LOCALAPPDATA%\aim-anywhere\sessions.db`) and confirm the
+   rows trained on the second monitor carry that monitor's `monitor_dpi`.
+9. On the higher-DPI monitor only, measure the mapping with a ruler instead of
+   trusting the log: put a target on screen, note its centre, then move the mouse
+   by `dpi/96` counts (`dpi/96` physical pixels at the default pointer speed with
+   "enhance pointer precision" off) and confirm the pointer travelled one
+   physical pixel per count, not one logical pixel. If the pointer moves by
+   `96/dpi` physical pixels per count, Windows is scaling the input and every
+   distance in the session is off by that factor; the log cannot detect this for
+   you. Record the measured value next to the `effective_pixels_per_degree` line
+   from step 5.
+
+Expected: the overlay follows the focused window across monitors, covers exactly
+one monitor's work area, sizes targets by that monitor's DPI, survives display
+changes while resident, and records which DPI a session ran on. A session whose
+monitor disappeared mid-run is ended and stored rather than silently continued
+on a stale geometry.
+
+Result: pass / fail. Notes:
+
+## 13. Known exclusions (do not record as failures)
 
 - exclusive-fullscreen games: not supported in this phase;
 - UAC secure desktop, lock screen, and login screen: not supported;
 - protected display surfaces and windows that keep themselves above topmost:
   not supported;
-- Windows 10: not part of this acceptance run.
+- Windows 10: not part of this acceptance run;
+- per-monitor DPI changes made while a monitor is unplugged: the app absorbs the
+  resulting `WM_DISPLAYCHANGE`, but there is no session to carry;
+- monitors with mixed orientation (portrait) are covered by the work-area rules
+  rather than by a dedicated checklist step.
 
-## 13. Verdict
+## 14. Verdict
 
 - Scenarios passed:
 - Scenarios failed or blocked:

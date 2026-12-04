@@ -62,6 +62,25 @@ pixels_per_degree = cm_per_360 x dpi / (2.54 x 360)
 
 `fov` 只用于报告屏幕占视野的比例（`screen_degrees / fov`），不影响任何尺寸。
 
+## 显示器 DPI 校正
+
+上面的尺度是**按基准 DPI（96）表述的**，也就是配置文件里写的那份数字。真正画目标时用这个尺度乘显示器自身的缩放比：
+
+```
+effective_pixels_per_degree = pixels_per_degree x dpi / 96
+```
+
+系统把 150% 缩放报告为 `dpi = 144`，于是 144/96 = 1.5，同样的角度在屏幕上占 1.5 倍的像素。`cm_per_360`、`fov` 不受影响：它们是手走多远和视野角，不是像素计数。
+
+日志里两个值都给：
+
+```
+profile_active name=cs2 cm_per_360=26.0 pixels_per_degree=45.45 …
+session_start started_at_ms=… dpi=144 pixels_per_degree=45.45 effective_pixels_per_degree=68.18 …
+```
+
+`pixels_per_degree` 是 profile 级（基准 DPI）的值，`effective_pixels_per_degree` 是这一局实际用的值。两者不一致时，物理测量结果应当对齐后者。
+
 ### 手算示例
 
 1600 DPI、游戏灵敏度 `1.0`、`yaw = 0.022`、视野 `106.26`：
@@ -138,14 +157,14 @@ settings_write_failed path=… error=…
 %LOCALAPPDATA%\aim-anywhere\sessions.db
 ```
 
-SQLite（内置编译的 `rusqlite`，不依赖系统安装的库），目录不存在时自动创建。数据库的 `user_version` 与每行的 `schema_version` 都写当前版本号，目前是 `2`。
+SQLite（内置编译的 `rusqlite`，不依赖系统安装的库），目录不存在时自动创建。数据库的 `user_version` 与每行的 `schema_version` 都写当前版本号，目前是 `3`。
 
 表 `sessions`，一条记录是一局已结束的训练：
 
 | 列 | 类型 | 含义 |
 |---|---|---|
 | `id` | INTEGER PRIMARY KEY AUTOINCREMENT | 行号，按写入顺序递增 |
-| `schema_version` | INTEGER NOT NULL | 写入时的表结构版本，当前为 `2` |
+| `schema_version` | INTEGER NOT NULL | 写入时的表结构版本，当前为 `3` |
 | `mode` | TEXT NOT NULL | 模式标识，Classic 为 `classic` |
 | `started_at_ms` | INTEGER NOT NULL | 开局时刻，Unix 毫秒 |
 | `duration_ms` | INTEGER NOT NULL | 捕获时长，不含暂停期 |
@@ -153,7 +172,8 @@ SQLite（内置编译的 `rusqlite`，不依赖系统安装的库），目录不
 | `misses` | INTEGER NOT NULL | 未命中数 |
 | `accuracy` | REAL NULL | `hits / (hits + misses)`；无尝试时为 `NULL` |
 | `mean_reaction_ms` | INTEGER NULL | 目标出现到命中的平均毫秒数；无命中时为 `NULL` |
-| `sensitivity_scale` | REAL NULL | 这一局用的训练尺度（像素/度）；`NULL` 表示写入时还没有灵敏度投影 |
+| `sensitivity_scale` | REAL NULL | 这一局用的训练尺度（基准 DPI 下的像素/度）；`NULL` 表示写入时还没有灵敏度投影 |
+| `monitor_dpi` | INTEGER NULL | 这一局训练所在显示器的 DPI；`NULL` 表示写入时还没有记录它 |
 
 没有命中也没有未命中的一局不写入：它不携带任何信息。写入失败不影响训练，程序记一条 `session_store_failed` 或 `storage_unavailable` 事件后继续。
 
@@ -163,10 +183,11 @@ SQLite（内置编译的 `rusqlite`，不依赖系统安装的库），目录不
 
 | 文件里的 `user_version` | 程序的行为 |
 |---|---|
-| `0` 或 `1` | 建表（已存在则跳过）→ 缺 `sensitivity_scale` 就 `ALTER TABLE` 补上 → 把 `user_version` 写成 `2`。旧行原样保留。 |
-| `2` | 什么都不改。 |
-| 大于 `2` | 什么都不写，日志记 `store_version_unsupported found=<文件里的> supported=2`，本次运行不落库但训练照常。 |
+| `0` 或 `1` | 建表（已存在则跳过）→ 缺 `sensitivity_scale`、`monitor_dpi` 就 `ALTER TABLE` 补上 → 把 `user_version` 写成 `3`。旧行原样保留。 |
+| `2` | 补上 `monitor_dpi` → 把 `user_version` 写成 `3`。旧行原样保留。 |
+| `3` | 什么都不改。 |
+| 大于 `3` | 什么都不写，日志记 `store_version_unsupported found=<文件里的> supported=3`，本次运行不落库但训练照常。 |
 
-补列这一步不只看版本号，还会实际查一次表结构：版本号已经被写成 `2`、但列没补上的文件也能被修好。
+补列这一步不只看版本号，还会实际查一次表结构：版本号已经被写成 `3`、但列没补上的文件也能被修好。
 
-`sensitivity_scale` 为 `NULL` 的行来自更早的版本：那时还没有灵敏度投影，这些局的几何不可比，程序不会替它们编一个尺度。
+`sensitivity_scale` 为 `NULL` 的行来自更早的版本：那时还没有灵敏度投影，这些局的几何不可比，程序不会替它们编一个尺度。`monitor_dpi` 为 `NULL` 的行同理：写入时还没记录显示器，程序不会替它们猜一个。

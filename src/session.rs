@@ -272,6 +272,26 @@ impl Session {
         }
     }
 
+    /// Move the session to a new work area without ending it.
+    ///
+    /// Only valid while the scale is unchanged — the caller ends the session
+    /// when the effective scale differs, so no row mixes two geometries. The
+    /// counters, the duration and the pause state carry over, and a running
+    /// session presents its next target inside the new area.
+    pub fn retarget(&mut self, now_ms: u64, work_area: Rect) {
+        let geometry = target_geometry(
+            self.mode.target_degrees,
+            self.scale.pixels_per_degree,
+            work_area,
+        );
+        self.placement.retarget(work_area, geometry);
+        if self.phase == Phase::Capturing {
+            self.present_target(now_ms);
+        } else {
+            self.target = None;
+        }
+    }
+
     fn present_target(&mut self, now_ms: u64) {
         self.target = Some(self.placement.next_target());
         self.target_shown_ms = now_ms;
@@ -508,6 +528,39 @@ mod tests {
         session.show(0);
         let hud = session.hud(500);
         assert_eq!(hud.cm_per_360, Some(26.0));
+    }
+
+    #[test]
+    fn retargeting_moves_the_target_and_keeps_the_counters() {
+        let mut session = session();
+        session.show(100);
+        let target = session.target().expect("a shown session has a target");
+        session.click(200, target.x, target.y);
+        assert_eq!(session.hits(), 1);
+
+        // A monitor to the left of the primary: negative origin, different size.
+        let secondary = Rect::new(-1920, 0, 0, 1080);
+        session.retarget(300, secondary);
+        assert_eq!(session.phase(), Phase::Capturing, "the session carries on");
+        assert_eq!(session.hits(), 1, "the counters survive the move");
+        let moved = session
+            .target()
+            .expect("a running session still has a target");
+        assert!(
+            secondary.contains(moved.x, moved.y),
+            "the target moved to the new work area"
+        );
+    }
+
+    #[test]
+    fn retargeting_a_hidden_session_presents_no_target() {
+        let mut session = session();
+        session.retarget(300, Rect::new(-1920, 0, 0, 1080));
+        assert_eq!(session.phase(), Phase::Idle);
+        assert!(
+            session.target().is_none(),
+            "nothing is painted while hidden"
+        );
     }
 
     #[test]

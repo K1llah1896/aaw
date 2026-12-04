@@ -4,6 +4,7 @@
 //! platform. Native Win32 code lives in [`win`] and is compiled on Windows only.
 
 pub mod blur;
+pub mod display;
 pub mod geometry;
 pub mod hotkeys;
 pub mod hud;

@@ -154,6 +154,20 @@ impl Placement {
         }
     }
 
+    /// Move to a new work area, keeping the generator so the sequence of
+    /// positions stays the same kind of sequence. The previous position is
+    /// forgotten: it belongs to a rectangle that no longer applies, so holding
+    /// the next target away from it would only bias the first placement.
+    pub fn retarget(&mut self, work_area: Rect, geometry: TargetGeometry) {
+        self.work_area = work_area;
+        self.geometry = TargetGeometry {
+            radius: geometry.radius.max(1),
+            separation: geometry.separation.max(1),
+            limited: geometry.limited,
+        };
+        self.last = None;
+    }
+
     pub fn work_area(&self) -> Rect {
         self.work_area
     }
@@ -202,6 +216,28 @@ impl Placement {
 mod tests {
     use super::*;
     use crate::sensitivity::DEFAULT_PIXELS_PER_DEGREE;
+
+    #[test]
+    fn a_retargeted_placement_stays_inside_the_new_area() {
+        let mut placement = Placement::new(work_area(), default_geometry(), 7);
+        assert!(work_area().contains(placement.next_target().x, placement.next_target().y));
+        // A monitor to the left of the primary has a negative origin, which is
+        // the case a naive `from_size(0, 0, …)` would get wrong.
+        let secondary = Rect::new(-1920, 0, 0, 1080);
+        let geometry = target_geometry(0.6, DEFAULT_PIXELS_PER_DEGREE, secondary);
+        placement.retarget(secondary, geometry);
+        assert_eq!(placement.work_area(), secondary);
+        for _ in 0..8 {
+            let target = placement.next_target();
+            assert!(
+                secondary.contains(target.x, target.y),
+                "target ({}, {}) escaped {}",
+                target.x,
+                target.y,
+                "the secondary work area"
+            );
+        }
+    }
 
     /// Classic's 0.6° at the default scale: the pre-profile 42 px radius.
     fn default_geometry() -> TargetGeometry {

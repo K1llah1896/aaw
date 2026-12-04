@@ -40,11 +40,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ULW_ALPHA, WINEVENT_OUTOFCONTEXT,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ULW_ALPHA,
+    WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::display::{self, Monitor};
 use crate::geometry::{Circle, Rect};
 use crate::hud;
 use crate::mode::Mode;
@@ -91,9 +93,12 @@ type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 /// Process-wide state reachable from the window procedure.
 struct App {
     hwnd: HWND,
-    work_area: Rect,
+    /// The monitor the overlay occupies. The work area, the DPI and the window
+    /// rectangle all come from here, so there is one answer to "which screen".
+    monitor: Monitor,
     session: Session,
-    /// The scale the session was created with, kept for the log and the HUD.
+    /// The profile-level scale: reference-DPI pixels per degree. The session
+    /// runs at `scale.at_dpi(monitor.dpi)`, which is what the geometry uses.
     scale: Scale,
     /// Name of the profile behind that scale, or `none` for the default.
     profile_name: String,
@@ -109,6 +114,20 @@ struct App {
 }
 
 impl App {
+    fn work_area(&self) -> Rect {
+        self.monitor.work_area
+    }
+
+    fn dpi(&self) -> u32 {
+        self.monitor.dpi
+    }
+
+    /// The scale the geometry actually uses: the profile's, corrected for the
+    /// monitor the overlay occupies.
+    fn effective_scale(&self) -> Scale {
+        self.scale.at_dpi(self.dpi())
+    }
+
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
@@ -190,12 +209,19 @@ pub fn run() -> AnyResult<()> {
         return Ok(());
     };
 
-    let _ = sys::enable_per_monitor_dpi_awareness();
+    // Every coordinate below is a physical pixel only while this succeeds, so
+    // the result belongs in the log rather than in a discarded `Result`. The log
+    // does not exist yet, which is why the outcome is carried down to it.
+    let dpi_awareness = sys::enable_per_monitor_dpi_awareness();
     let log_path = EventLog::default_path();
     let mut log = EventLog::open_for_startup(&log_path)?;
     install_panic_hook(log_path.clone());
 
     log.event(&format!("start pid={}", std::process::id()));
+    match &dpi_awareness {
+        Ok(()) => log.event("dpi_awareness context=per-monitor-v2"),
+        Err(error) => log.event(&format!("dpi_awareness_failed error={error}")),
+    }
     // Fail loudly instead of losing every later evidence line on an
     // unwritable log path.
     log.verify_written()?;
@@ -208,11 +234,22 @@ pub fn run() -> AnyResult<()> {
 
     register_window_class(instance)?;
 
-    let work_area = sys::work_area()?;
-    log.event(&format!(
-        "work_area left={} top={} right={} bottom={}",
-        work_area.left, work_area.top, work_area.right, work_area.bottom
-    ));
+    let monitors = sys::monitors()?;
+    for monitor in &monitors {
+        log.event(&format!(
+            "monitor index={} device={} dpi={} primary={} work={},{},{},{}",
+            monitor.index,
+            monitor.device,
+            monitor.dpi,
+            monitor.primary as u8,
+            monitor.work_area.left,
+            monitor.work_area.top,
+            monitor.work_area.right,
+            monitor.work_area.bottom
+        ));
+    }
+    let monitor = select_monitor(&monitors, &mut log)?;
+    let work_area = monitor.work_area;
     // The scale depends on the work area (the screen spans some number of
     // degrees), so its line comes after the work area is known.
     // A profile that resolves names itself; anything else is reported as the
@@ -234,7 +271,7 @@ pub fn run() -> AnyResult<()> {
         }
     };
 
-    let hwnd = create_overlay_window(instance, work_area)?;
+    let hwnd = create_overlay_window(instance, &monitor)?;
     log.event(&format!("hwnd={}", hwnd.0 as usize));
 
     // The tray window must exist before the first icon, and a missing tray is
@@ -248,15 +285,16 @@ pub fn run() -> AnyResult<()> {
     let hud_font = create_font(hud::HUD_FONT_HEIGHT)?;
 
     // The profile itself was reported right after the work area was read; what
-    // is decided here is the geometry the scale produces.
-    let session = Session::new(Mode::classic(), scale, work_area, seed());
-    if let Some(limited) = session.geometry().limit_event(scale.pixels_per_degree) {
+    // is decided here is the geometry the scale produces on this monitor.
+    let effective = scale.at_dpi(monitor.dpi);
+    let session = Session::new(Mode::classic(), effective, work_area, seed());
+    if let Some(limited) = session.geometry().limit_event(effective.pixels_per_degree) {
         log.event(&limited);
     }
 
     APP.set(Mutex::new(App {
         hwnd,
-        work_area,
+        monitor,
         session,
         scale,
         profile_name,
@@ -454,7 +492,37 @@ fn register_window_class(instance: HINSTANCE) -> AnyResult<()> {
     Ok(())
 }
 
-fn create_overlay_window(instance: HINSTANCE, work_area: Rect) -> AnyResult<HWND> {
+/// Pick the monitor the overlay should occupy and record the choice.
+///
+/// The rule itself lives in `display::choose` so it can be tested without a
+/// monitor attached; this only supplies the two hints and writes the line.
+fn select_monitor(monitors: &[Monitor], log: &mut EventLog) -> AnyResult<Monitor> {
+    let chosen = display::choose(
+        monitors,
+        sys::monitor_of_foreground(),
+        sys::monitor_of_cursor(),
+    );
+    let monitor = chosen
+        .and_then(|index| monitors.iter().find(|monitor| monitor.index == index))
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or("no monitor to place the overlay on")?;
+    log.event(&format!(
+        "monitor_chosen index={} device={} dpi={} primary={} work={},{},{},{}",
+        monitor.index,
+        monitor.device,
+        monitor.dpi,
+        monitor.primary as u8,
+        monitor.work_area.left,
+        monitor.work_area.top,
+        monitor.work_area.right,
+        monitor.work_area.bottom
+    ));
+    Ok(monitor)
+}
+
+fn create_overlay_window(instance: HINSTANCE, monitor: &Monitor) -> AnyResult<HWND> {
+    let work_area = monitor.work_area;
     let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     let hwnd = unsafe {
         CreateWindowExW(
@@ -585,6 +653,58 @@ unsafe extern "system" fn foreground_changed(
     sync_window();
 }
 
+/// Re-read the monitor list and move the overlay to the monitor the user is
+/// working on, if that changed.
+///
+/// Called in the unlocked section of the window procedure, because it rebuilds
+/// surfaces and moves the window.
+fn handle_display_change(reason: &str) {
+    let Some(app) = APP.get() else { return };
+    let Ok(mut app) = app.lock() else { return };
+    // Logged before anything can fail: this is the only proof the message
+    // reached us at all, which matters when nothing needed to change.
+    let current = app.monitor.device.clone();
+    app.log.event(&format!(
+        "display_change_seen reason={reason} current={current}"
+    ));
+    let monitors = match sys::monitors() {
+        Ok(monitors) => monitors,
+        Err(error) => {
+            // Keeping the geometry we have beats dropping the overlay: it may
+            // still be the right one, and the next change will re-read it.
+            app.log.event(&format!(
+                "display_change_failed reason={reason} error={error}"
+            ));
+            return;
+        }
+    };
+    let chosen = display::choose(
+        &monitors,
+        sys::monitor_of_foreground(),
+        sys::monitor_of_cursor(),
+    );
+    // Staying on the current device beats jumping to a monitor the selection
+    // rule picked from a stale foreground window; only a monitor that is gone
+    // forces a move.
+    let target = monitors
+        .iter()
+        .find(|monitor| monitor.device == app.monitor.device)
+        .or_else(|| chosen.and_then(|index| monitors.iter().find(|monitor| monitor.index == index)))
+        .or_else(|| monitors.first())
+        .cloned();
+    let Some(target) = target else {
+        app.log.event(&format!(
+            "display_change_failed reason={reason} error=no monitor"
+        ));
+        return;
+    };
+    if let Err(error) = app.retarget(target, reason) {
+        app.log.event(&format!(
+            "display_change_failed reason={reason} error={error}"
+        ));
+    }
+}
+
 fn run_message_loop() -> AnyResult<()> {
     let mut message = MSG::default();
     loop {
@@ -659,6 +779,18 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(0);
     }
 
+    if message == WM_DISPLAYCHANGE || message == WM_DPICHANGED {
+        // Same reason as `WM_HOTKEY`: retargeting rebuilds the window and the
+        // surfaces, and both send messages back into this procedure.
+        let reason = if message == WM_DPICHANGED {
+            "dpichanged"
+        } else {
+            "displaychange"
+        };
+        handle_display_change(reason);
+        return LRESULT(0);
+    }
+
     if message == WM_HOTKEY {
         // State change and window syncing happen outside the window procedure
         // lock: ShowWindow and UpdateLayeredWindow send messages back into this
@@ -689,8 +821,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (client_x, client_y) = client_point_from_lparam(lparam);
-            let screen_x = client_x + app.work_area.left;
-            let screen_y = client_y + app.work_area.top;
+            let screen_x = client_x + app.work_area().left;
+            let screen_y = client_y + app.work_area().top;
             let now = app.now_ms();
             let attempt = app.session.click(now, screen_x, screen_y);
             let (hits, misses) = (app.session.hits(), app.session.misses());
@@ -776,6 +908,10 @@ fn apply(app: &mut App, command: Command) {
             if app.visible() {
                 app.end_session(now);
             } else {
+                // Which monitor to occupy is decided while showing, because
+                // that is when the user's foreground window matters. A failure
+                // to re-read the list leaves the geometry we already have.
+                app.refresh_monitor("show");
                 app.start_session(now);
                 app.paint_then_capture_backdrop();
             }
@@ -875,6 +1011,153 @@ fn open_data_folder() {
     }
 }
 impl App {
+    /// Re-run the monitor selection rule and retarget if it moved.
+    ///
+    /// Called while the overlay is hidden, so the retarget itself has nothing
+    /// to repaint; `start_session` paints the frame that follows.
+    fn refresh_monitor(&mut self, reason: &str) {
+        let monitors = match sys::monitors() {
+            Ok(monitors) => monitors,
+            Err(error) => {
+                self.log.event(&format!(
+                    "display_change_failed reason={reason} error={error}"
+                ));
+                return;
+            }
+        };
+        let chosen = display::choose(
+            &monitors,
+            sys::monitor_of_foreground(),
+            sys::monitor_of_cursor(),
+        );
+        let Some(monitor) = chosen
+            .and_then(|index| monitors.iter().find(|monitor| monitor.index == index))
+            .cloned()
+        else {
+            return;
+        };
+        if let Err(error) = self.retarget(monitor, reason) {
+            self.log.event(&format!(
+                "display_change_failed reason={reason} error={error}"
+            ));
+        }
+    }
+
+    /// Move the overlay to `monitor` and absorb the change.
+    ///
+    /// The session survives when the effective scale is unchanged: the counters,
+    /// the clock and the pause state carry over and the next target is
+    /// presented inside the new work area. A different effective scale ends the
+    /// session and stores it, because one row must not mix two geometries.
+    fn retarget(&mut self, monitor: Monitor, reason: &str) -> AnyResult<()> {
+        let now_ms = self.now_ms();
+        let previous = self.monitor.clone();
+        let old_effective = self.effective_scale();
+        let new_effective = self.scale.at_dpi(monitor.dpi);
+        let scale_changed =
+            (old_effective.pixels_per_degree - new_effective.pixels_per_degree).abs() > 1e-9;
+        let unchanged = display::same_monitor(&previous, &monitor)
+            && previous.work_area == monitor.work_area
+            && !scale_changed;
+        if unchanged {
+            return Ok(());
+        }
+
+        let was_visible = self.visible();
+        let was_paused = self.paused();
+        self.monitor = monitor.clone();
+
+        // Rebuild rather than resize: a reused surface would give the overlay a
+        // second painting path, and every piece of evidence we have was taken on
+        // the freshly created one.
+        let width = monitor.work_area.width();
+        let height = monitor.work_area.height();
+        if width != self.surface.width || height != self.surface.height {
+            self.surface = Surface::new(width, height)?;
+            self.text_surface = Surface::new(width, height)?;
+        }
+
+        let outcome = if scale_changed {
+            if let Some(result) = self.session.hide(now_ms) {
+                self.record(&result);
+            }
+            self.session = Session::new(Mode::classic(), new_effective, monitor.work_area, seed());
+            if was_visible {
+                self.started_at_ms = unix_ms();
+                let ended = self.session.show(now_ms);
+                debug_assert!(ended.is_none());
+                if was_paused {
+                    self.session.pause(now_ms);
+                }
+                self.log.event(&format!(
+                    "session_start started_at_ms={} blur={} profile={} cm_per_360=none dpi={} pixels_per_degree={:.2} effective_pixels_per_degree={:.2} target_degrees={}",
+                    self.started_at_ms,
+                    self.blur_enabled as u8,
+                    self.profile_name,
+                    monitor.dpi,
+                    self.scale.pixels_per_degree,
+                    new_effective.pixels_per_degree,
+                    self.session.mode().target_degrees
+                ));
+                self.log_target();
+            }
+            if was_visible {
+                "restarted"
+            } else {
+                "ended"
+            }
+        } else {
+            self.session.retarget(now_ms, monitor.work_area);
+            if was_visible {
+                self.log_target();
+                "kept"
+            } else {
+                "idle"
+            }
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                monitor.work_area.left,
+                monitor.work_area.top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        self.log.event(&format!(
+            "display_changed reason={reason} from={}/{} to={}/{} work={},{},{},{} dpi={} effective_pixels_per_degree={:.2} session={outcome}",
+            previous.device,
+            previous.dpi,
+            monitor.device,
+            monitor.dpi,
+            monitor.work_area.left,
+            monitor.work_area.top,
+            monitor.work_area.right,
+            monitor.work_area.bottom,
+            monitor.dpi,
+            new_effective.pixels_per_degree
+        ));
+
+        // The snapshot belongs to the screen it was taken from, so it is dropped
+        // and, while capturing, retaken from the monitor we just moved to.
+        self.backdrop = None;
+        if self.capturing() {
+            self.paint_then_capture_backdrop();
+        } else {
+            if let Err(error) = self.render() {
+                self.log.event(&format!("render_error {error}"));
+            }
+            if let Err(error) = self.apply_visibility(was_visible) {
+                self.log.event(&format!("visibility_error {error}"));
+            }
+            self.log_paint_evidence();
+        }
+        Ok(())
+    }
+
     fn start_session(&mut self, now_ms: u64) {
         let ended = self.session.show(now_ms);
         if let Some(result) = ended {
@@ -887,12 +1170,18 @@ impl App {
             .cm_per_360
             .map(|value| format!("{value:.1}"))
             .unwrap_or_else(|| "none".to_string());
+        // Both scales are printed: the profile-level one is what the user's
+        // settings describe, the effective one is what the geometry uses. A
+        // disagreement between them and a physical measurement is then one log
+        // line apart rather than a guess.
         self.log.event(&format!(
-            "session_start started_at_ms={} blur={} profile={} cm_per_360={cm_per_360} pixels_per_degree={:.2} target_degrees={}",
+            "session_start started_at_ms={} blur={} profile={} cm_per_360={cm_per_360} dpi={} pixels_per_degree={:.2} effective_pixels_per_degree={:.2} target_degrees={}",
             self.started_at_ms,
             self.blur_enabled as u8,
             self.profile_name,
+            self.dpi(),
             self.scale.pixels_per_degree,
+            self.effective_scale().pixels_per_degree,
             self.session.mode().target_degrees
         ));
         self.log_target();
@@ -911,6 +1200,7 @@ impl App {
         let record = SessionRecord {
             result: *result,
             started_at_ms: self.started_at_ms,
+            monitor_dpi: Some(self.dpi()),
         };
         let accuracy = result
             .accuracy
@@ -928,8 +1218,12 @@ impl App {
             },
         };
         self.log.event(&format!(
-            "session_end mode={} hits={} misses={} accuracy={accuracy} duration_ms={} stored={stored}",
-            result.mode, result.hits, result.misses, result.duration_ms
+            "session_end mode={} hits={} misses={} accuracy={accuracy} duration_ms={} dpi={} stored={stored}",
+            result.mode,
+            result.hits,
+            result.misses,
+            result.duration_ms,
+            self.dpi()
         ));
     }
 
@@ -989,7 +1283,7 @@ impl App {
                 return None;
             }
         };
-        match small.grab_screen(self.work_area, width, height) {
+        match small.grab_screen(self.work_area(), width, height) {
             Ok(()) => {}
             Err(error) => {
                 self.log
@@ -1034,12 +1328,14 @@ impl App {
             // Paused keeps the targets on screen but dims them, so the user
             // still sees where they were while input is released.
             let dim = if self.paused() { 0.35 } else { 1.0 };
+            let work_area = self.work_area();
             if let Some(target) = self.session.target() {
-                draw_target(&mut self.surface, &target, self.work_area, dim);
+                draw_target(&mut self.surface, &target, work_area, dim);
             }
             self.paint_hud();
         }
-        self.surface.present(self.hwnd, self.work_area)
+        let work_area = self.work_area();
+        self.surface.present(self.hwnd, work_area)
     }
 
     fn paint_hud(&mut self) {
@@ -1253,6 +1549,7 @@ impl App {
     fn pixel_census(&mut self) -> (usize, usize, usize, usize) {
         let width = self.surface.width as usize;
         let target = self.session.target();
+        let work_area = self.work_area();
         let canvas = self.surface.canvas();
         let mut target_pixels = 0;
         let mut backdrop_pixels = 0;
@@ -1270,8 +1567,8 @@ impl App {
             if in_hud {
                 hud_pixels += 1;
             } else if let Some(target) = target {
-                let dx = x - (target.x - self.work_area.left);
-                let dy = y - (target.y - self.work_area.top);
+                let dx = x - (target.x - work_area.left);
+                let dy = y - (target.y - work_area.top);
                 let radius = target.radius + 2;
                 if dx * dx + dy * dy <= radius * radius {
                     target_pixels += 1;

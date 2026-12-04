@@ -452,10 +452,101 @@ rather than guessed.
   "enhance pointer precision" off. Neither is verified here, and the application
   cannot read the correct value: a profile entered on another setting is wrong by
   that factor.
-- Mixed-DPI monitors remain unverified; the layout is in physical pixels, so the
-  derived `screen_degrees` is only as right as the work area it is given.
+- Mixed-DPI monitors remain unverified on hardware: the correction is unit-tested
+  and logged, and the manual checklist has a step for it, but this machine runs
+  both monitors at 100%.
 - The migration is tested against a constructed version-1 database, not against a
   copy of one produced by the previous release build.
+
+## Display adaptation: one monitor at a time, DPI-correct geometry
+
+### What changed
+
+- The overlay no longer covers only the primary work area. On every show it
+  reads the monitor list with `EnumDisplayMonitors` (name, work area in physical
+  pixels, DPI, primary flag) and occupies the monitor holding the foreground
+  window, falling back to the monitor under the pointer and then to the primary
+  one.
+- Display identity is the device name, not the enumeration index, because the
+  enumeration order is not stable across boots.
+- The work area is the monitor's own `rcWork`, so a monitor placed left of the
+  primary one yields negative coordinates and the geometry follows.
+- Targets are sized with the profile scale corrected for the monitor DPI
+  (`effective_pixels_per_degree = pixels_per_degree x dpi / 96`); the profile
+  value stays the reference-DPI number and both are logged.
+- `WM_DISPLAYCHANGE` and `WM_DPICHANGED` are absorbed while resident: the overlay
+  re-reads the monitors and re-targets in place. A change that alters the
+  effective scale ends the running session and stores it; one that does not
+  keeps it, so a single row never mixes two geometries.
+- Stored rows gained a `monitor_dpi` column (schema 3). A version-2 database is
+  migrated in place; its existing rows read back with `monitor_dpi = NULL`.
+- The DPI-awareness request is logged (`dpi_awareness context=per-monitor-v2`)
+  so a silently-unaware process is visible in the log rather than inferred from
+  wrong coordinates.
+
+### Automated evidence
+
+Debug and release probe runs, `probe summary passed=68 failed=0`, exit 0. The values below are from the release run (the debug run passes the same 68 with different random target positions):
+
+| Check | Observed |
+| --- | --- |
+| `secondary-monitor-present` | `monitors=2 (\\.\DISPLAY2*@96 \\.\DISPLAY1@96)` |
+| `overlay-follows-foreground-monitor` | `to=\\.\DISPLAY1/96 window=(2560,-626,3640,1246) expected=2560,-626,3640,1246` |
+| `target-inside-secondary-work-area` | `target=(3307,383) r=42 area=Rect { left: 2560, top: -626, right: 3640, bottom: 1246 }` |
+| `session-counts-secondary-monitor-click` | `posted a click at (3307, 383) on \\.\DISPLAY1` |
+| `display-change-absorbed` | `reason=displaychange sent=0 overlay_still_visible=true session_ended=false rect=2560,-626,3640,1246` |
+| `dpi-change-absorbed` | `reason=dpichanged sent=0 overlay_still_visible=true session_ended=false rect=2560,-626,3640,1246` |
+| `stored-session-records-monitor-dpi` | `rows=2 last_dpi=Some(96) last_scale=Some(70.0)` |
+
+The overlay's own log for that run:
+
+```
+t=24 monitor index=0 device=\.\DISPLAY2 dpi=96 primary=1 work=0,0,2560,1032
+t=24 monitor index=1 device=\.\DISPLAY1 dpi=96 primary=0 work=2560,-626,3640,1246
+t=24 monitor_chosen index=0 device=\.\DISPLAY2 dpi=96 primary=1 work=0,0,2560,1032
+t=2327 display_changed reason=show from=\.\DISPLAY2/96 to=\.\DISPLAY1/96 work=2560,-626,3640,1246 dpi=96 effective_pixels_per_degree=70.00 session=idle
+t=3354 display_change_seen reason=displaychange current=\.\DISPLAY1
+```
+
+`paint_state … rect=2560,-626,3640,1246 surface=1080x1872` confirms the layered
+surface was reallocated for the portrait monitor rather than reused.
+
+### Backdrop latency after the change
+
+Both monitors are 100% scaled here, so the backdrop is taken at the same
+downsample factor as before. Release: `41/12/67/122`,
+`32/13/66/112`, `33/10/51/95`. Debug: `36/121/164/322`, `26/120/164/311`,
+`24/92/125/242`. Re-targeting to another monitor rebuilds the snapshot, which is
+why the 1080x1872 surface costs about the same as the 2560x1032 one at this
+scale.
+
+### Defect found during this phase
+
+`WM_DPICHANGED` could not be synthesized the obvious way, and the probe silently
+did not test it. Posting it fails with `ERROR_MESSAGE_SYNC_ONLY` (0x80070487):
+it is a synchronous-only message that carries a `RECT*`. Sending it with a null
+pointer returns 0 but is dropped before dispatch, so the check read as a failure
+of the overlay rather than of the probe. The probe now posts `WM_DISPLAYCHANGE`
+and *sends* `WM_DPICHANGED` with a real suggested rectangle, and reports the
+handler's result (`sent=…`) in the check detail. Worth recording because a
+synthetic message that never arrives looks exactly like a handler that ignores
+it.
+
+### Not covered
+
+- Both monitors on this machine are 100% scaled, so the DPI correction is
+  verified by unit tests (`a_scale_is_corrected_for_the_monitor_dpi`) and by the
+  logged `effective_pixels_per_degree`, not by observing a target on a monitor at
+  another scaling factor. The manual checklist gained a step for that.
+- No monitor was physically unplugged during the run. Removal is covered by the
+  same `handle_display_change` path that the synthetic display change exercises,
+  but the "the occupied monitor disappeared" branch was not observed on hardware.
+- The display-change handler is exercised with synthetic messages and with the
+  real `WM_DISPLAYCHANGE` Windows sends when the probe moves its own window; a
+  real resolution change or scaling change made in Settings was not performed
+  during the automated run.
+- Orientation changes (rotating a portrait monitor) and per-monitor scaling
+  changes are covered by the same code path but not by a recorded run.
 
 ## Known limitations observed
 
@@ -484,7 +575,8 @@ rather than guessed.
 
 ## Verdict
 
-Go for the Classic training phase and the sensitivity projection (both implemented; see the sections above). The named browser (Chrome) and editor (Zed)
+Go for the Classic training phase, the sensitivity projection and display
+adaptation (all implemented; see the sections above). The named browser (Chrome) and editor (Zed)
 confirmation is recorded above: the overlay appears above both, takes no focus,
 and keeps their focused child window focused across hide and show. The behaviour the
 product depends on — a transparent, topmost, non-activating overlay whose

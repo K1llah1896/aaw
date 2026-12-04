@@ -54,6 +54,8 @@ mod real {
     const HT_TRANSPARENT: i32 = -1;
     const HT_CLIENT: i32 = 1;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    const WM_DPICHANGED: u32 = 0x02E0;
 
     static BASE_CLICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -213,7 +215,7 @@ mod real {
     // -----------------------------------------------------------------------
 
     fn run_base(options: &Options, log: &mut EventLog, checks: &mut Checks) -> AnyResult<()> {
-        let work_area = sys::work_area()?;
+        let work_area = sys::primary_work_area()?;
         log.event(&format!(
             "probe_work_area left={} top={} right={} bottom={}",
             work_area.left, work_area.top, work_area.right, work_area.bottom
@@ -751,7 +753,191 @@ mod real {
             format!("while hidden WM_NCHITTEST({resumed_x}, {resumed_y}) = {routed_hidden}"),
         );
 
-        // 11. Exit unregisters the shortcuts and stops the process.
+        // 11. Multi-monitor: the overlay covers the monitor the user is working
+        //     on, and a session trained there routes its clicks through that
+        //     monitor's work area.
+        let monitors = sys::monitors()?;
+        let secondary = monitors.iter().find(|monitor| !monitor.primary).cloned();
+        checks.record(
+            "secondary-monitor-present",
+            secondary.is_some(),
+            format!(
+                "monitors={} ({})",
+                monitors.len(),
+                monitors
+                    .iter()
+                    .map(|monitor| format!(
+                        "{}{}@{}",
+                        monitor.device,
+                        if monitor.primary { "*" } else { "" },
+                        monitor.dpi
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        );
+        match &secondary {
+            None => {
+                for name in [
+                    "overlay-follows-foreground-monitor",
+                    "target-inside-secondary-work-area",
+                    "session-counts-secondary-monitor-click",
+                ] {
+                    checks.fail(name, "this machine has a single monitor");
+                }
+            }
+            Some(secondary) => {
+                // Move the ordinary application there first: the overlay picks
+                // the monitor of the foreground window when it is shown.
+                if let Err(error) = move_window(base, secondary.work_area) {
+                    checks.fail("overlay-follows-foreground-monitor", format!("{error}"));
+                } else {
+                    force_foreground(base);
+                    pump_loop(Duration::from_millis(300));
+                    let shown_again = count_occurrences(&log_path, "state visible=1");
+                    let changes = count_occurrences(&log_path, "display_changed");
+                    log.event("probe_hotkey_sent show_hide");
+                    send_hotkey(hotkeys::SHOW_HIDE_VK);
+                    poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                        (is_visible(overlay)
+                            && count_occurrences(&log_path, "state visible=1") > shown_again
+                            && count_occurrences(&log_path, "display_changed") > changes)
+                            .then_some(())
+                    });
+                    let moved_line =
+                        last_line_of(&read_log(&log_path), "display_changed").unwrap_or_default();
+                    let to_device =
+                        last_field_of(&moved_line, "", "to=").unwrap_or_else(|| "none".to_string());
+                    let rect = window_rect(overlay);
+                    let covers =
+                        rect.is_some_and(|rect| rect_matches(rect, secondary.work_area, 2));
+                    checks.record(
+                        "overlay-follows-foreground-monitor",
+                        covers && to_device.starts_with(&secondary.device),
+                        format!(
+                            "to={to_device} window={} expected={},{},{},{}",
+                            rect.map(|rect| format!(
+                                "({},{},{},{})",
+                                rect.left, rect.top, rect.right, rect.bottom
+                            ))
+                            .unwrap_or_else(|| "unavailable".to_string()),
+                            secondary.work_area.left,
+                            secondary.work_area.top,
+                            secondary.work_area.right,
+                            secondary.work_area.bottom
+                        ),
+                    );
+                    match wait_for_target(&log_path) {
+                        Some((x, y, radius)) => {
+                            let area = secondary.work_area;
+                            let inside = area.contains(x, y)
+                                && x - radius >= area.left
+                                && x + radius <= area.right
+                                && y - radius >= area.top
+                                && y + radius <= area.bottom;
+                            checks.record(
+                                "target-inside-secondary-work-area",
+                                inside,
+                                format!("target=({x},{y}) r={radius} area={area:?}"),
+                            );
+                            // A click posted through the secondary monitor's
+                            // rectangle: the client offset uses that monitor's
+                            // origin, which is the coordinate bug this catches.
+                            let hits_before = count_occurrences(&log_path, "hit x=");
+                            post_click(overlay, (x, y), area);
+                            let counted = poll_until(
+                                Duration::from_secs(3),
+                                Duration::from_millis(30),
+                                || {
+                                    (count_occurrences(&log_path, "hit x=") > hits_before)
+                                        .then_some(())
+                                },
+                            );
+                            checks.record(
+                                "session-counts-secondary-monitor-click",
+                                counted.is_some(),
+                                format!("posted a click at ({x}, {y}) on {}", secondary.device),
+                            );
+                        }
+                        None => {
+                            checks.fail(
+                                "target-inside-secondary-work-area",
+                                "no target was logged after the move",
+                            );
+                            checks.fail(
+                                "session-counts-secondary-monitor-click",
+                                "no target to click",
+                            );
+                        }
+                    }
+                }
+
+                // A display change while resident is absorbed rather than
+                // ignored: the handler re-reads the monitor list and, when
+                // nothing moved, keeps the session.
+                // `WM_DPICHANGED` carries a `RECT*` in `lparam`, so it is a
+                // synchronous-only message: posting it fails with
+                // `ERROR_MESSAGE_SYNC_ONLY` (0x487), and sending it with a null
+                // pointer is dropped before dispatch. The suggested rectangle is
+                // ignored by the handler, but it still has to be a real one.
+                let suggested = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                };
+                for (name, message, reason, pointer) in [
+                    (
+                        "display-change-absorbed",
+                        WM_DISPLAYCHANGE,
+                        "displaychange",
+                        LPARAM(0),
+                    ),
+                    (
+                        "dpi-change-absorbed",
+                        WM_DPICHANGED,
+                        "dpichanged",
+                        LPARAM((&suggested as *const RECT) as isize),
+                    ),
+                ] {
+                    let seen = count_occurrences(
+                        &log_path,
+                        &format!("display_change_seen reason={reason}"),
+                    );
+                    let ends = count_occurrences(&log_path, "session_end mode=");
+                    let sent =
+                        unsafe { SendMessageW(overlay, message, Some(WPARAM(0)), Some(pointer)) };
+                    let handled =
+                        poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                            (count_occurrences(
+                                &log_path,
+                                &format!("display_change_seen reason={reason}"),
+                            ) > seen)
+                                .then_some(())
+                        });
+                    let still_visible = is_visible(overlay);
+                    // Absorbing the change must not end the session when the
+                    // scale is unchanged, and the surface must still match the
+                    // monitor the overlay is on.
+                    let ended = count_occurrences(&log_path, "session_end mode=") != ends;
+                    let painted =
+                        last_line_of(&read_log(&log_path), "paint_state").unwrap_or_default();
+                    let area = secondary.work_area;
+                    let rect = format!("{},{},{},{}", area.left, area.top, area.right, area.bottom);
+                    let on_monitor = painted.contains(&format!("rect={rect} "));
+                    checks.record(
+                        name,
+                        handled.is_some() && still_visible && !ended && on_monitor,
+                        format!(
+                            "reason={reason} sent={} overlay_still_visible={still_visible} session_ended={ended} rect={rect}",
+                            sent.0
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 12. Exit unregisters the shortcuts and stops the process.
         unsafe { PostMessageW(Some(overlay), WM_CLOSE, WPARAM(0), LPARAM(0))? };
         let exited = overlay_child.wait_exit(Duration::from_secs(5));
         checks.record(
@@ -787,6 +973,30 @@ mod real {
             cleanup.contains("process_exit"),
             "overlay logged its final state",
         );
+
+        // 13. The stored row records the monitor DPI the session trained on, so
+        //     two sessions trained at different scaling are distinguishable
+        //     after the fact.
+        let database = data_dir.join("sessions.db");
+        match Store::open(&database) {
+            Ok(store) => match store.read_all() {
+                Ok(rows) => {
+                    let last = rows.last();
+                    checks.record(
+                        "stored-session-records-monitor-dpi",
+                        last.is_some_and(|row| row.monitor_dpi.is_some()),
+                        format!(
+                            "rows={} last_dpi={:?} last_scale={:?}",
+                            rows.len(),
+                            last.and_then(|row| row.monitor_dpi),
+                            last.and_then(|row| row.sensitivity_scale)
+                        ),
+                    );
+                }
+                Err(error) => checks.fail("stored-session-records-monitor-dpi", error),
+            },
+            Err(error) => checks.fail("stored-session-records-monitor-dpi", error),
+        }
 
         run_without_blur(options, log, checks, work_area)?;
         run_tray_exit(options, checks, work_area)?;
@@ -1341,7 +1551,7 @@ mod real {
             is_above(overlay, target),
             format!("{} is above {}", hwnd_id(overlay), hwnd_id(target)),
         );
-        if let Ok(work_area) = sys::work_area() {
+        if let Ok(work_area) = sys::primary_work_area() {
             if let Some(rect) = window_rect(overlay) {
                 checks.record(
                     "overlay-covers-work-area",
@@ -1418,6 +1628,23 @@ mod real {
                 let _ = DestroyWindow(self.0);
             }
         }
+    }
+
+    /// Move an existing window onto a work area, keeping it visible and without
+    /// activating it: activation is what the probe controls separately.
+    fn move_window(hwnd: HWND, work_area: Rect) -> AnyResult<()> {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                work_area.left,
+                work_area.top,
+                work_area.width(),
+                work_area.height(),
+                SWP_NOACTIVATE,
+            )?;
+        }
+        Ok(())
     }
 
     fn create_base_window(work_area: Rect) -> AnyResult<HWND> {

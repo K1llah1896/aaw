@@ -119,6 +119,23 @@ impl Scale {
         }
     }
 
+    /// The same scale, corrected for a monitor's DPI.
+    ///
+    /// Pointer movement is reported by Windows in physical pixels, and at
+    /// 144 DPI one count covers 1.5 of them, so a profile's pixels-per-degree
+    /// is a reference-DPI figure. cm/360° is a property of the profile and does
+    /// not change: the correction is about how desktop pixels are counted, not
+    /// about the user's sensitivity.
+    pub fn at_dpi(&self, dpi: u32) -> Self {
+        Self {
+            pixels_per_degree: crate::display::effective_pixels_per_degree(
+                self.pixels_per_degree,
+                dpi,
+            ),
+            ..*self
+        }
+    }
+
     /// How much of the game's view the work area spans.
     pub fn screen_degrees(&self, work_area_width: i32) -> f64 {
         f64::from(work_area_width.max(0)) / self.pixels_per_degree
@@ -266,6 +283,23 @@ mod tests {
         assert!((scale.pixels_per_degree - expected).abs() < 1e-9);
         // The bogus sensitivity/yaw did not leak into the result.
         assert!((scale.pixels_per_degree - 1.0 / (99.0 * 99.0)).abs() > 1.0);
+    }
+
+    #[test]
+    fn a_scale_is_corrected_for_the_monitor_dpi() {
+        let scale = Scale {
+            pixels_per_degree: 70.0,
+            cm_per_360: Some(26.0),
+            fov: Some(103.0),
+            scoped_cm_per_360: None,
+        };
+        let scaled = scale.at_dpi(144);
+        assert!((scaled.pixels_per_degree - 105.0).abs() < 1e-9);
+        // The profile's own numbers are not DPI-dependent: cm/360° is hand
+        // travel, not a pixel count.
+        assert_eq!(scaled.cm_per_360, Some(26.0));
+        assert_eq!(scaled.fov, Some(103.0));
+        assert!((scale.at_dpi(96).pixels_per_degree - 70.0).abs() < 1e-9);
     }
 
     #[test]

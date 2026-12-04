@@ -12,12 +12,17 @@ use crate::session::SessionResult;
 
 /// Version of the table layout this build writes.
 ///
-/// Version 2 added `sensitivity_scale`. A database written by an older build is
-/// migrated in place when it is opened; a newer one is left untouched.
-pub const SCHEMA_VERSION: i64 = 2;
+/// Version 2 added `sensitivity_scale` and version 3 added `monitor_dpi`. A
+/// database written by an older build is migrated in place when it is opened; a
+/// newer one is left untouched.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The column the version-1 layout lacks.
 const SCALE_COLUMN: &str = "sensitivity_scale";
+
+/// The column the version-2 layout lacks. Nullable because a row written on a
+/// build that did not record it cannot be given a truthful value afterwards.
+const DPI_COLUMN: &str = "monitor_dpi";
 
 /// The version-1 table, kept so the migration can be tested against the real
 /// layout instead of a paraphrase of it.
@@ -49,6 +54,9 @@ pub struct SessionRecord {
     pub result: SessionResult,
     /// Unix milliseconds when the session started.
     pub started_at_ms: u64,
+    /// DPI of the monitor the session was trained on, or `None` when the
+    /// caller did not know it.
+    pub monitor_dpi: Option<u32>,
 }
 
 /// An open session database.
@@ -99,7 +107,8 @@ impl Store {
                  misses INTEGER NOT NULL,
                  accuracy REAL,
                  mean_reaction_ms INTEGER,
-                 {SCALE_COLUMN} REAL
+                 {SCALE_COLUMN} REAL,
+                 {DPI_COLUMN} INTEGER
              );"
         )) {
             return Err(format!("database_unavailable error={error}"));
@@ -107,11 +116,13 @@ impl Store {
         // `CREATE TABLE IF NOT EXISTS` leaves a version-1 table alone, so the
         // added column needs its own step. Checking the columns rather than only
         // the version also repairs a file whose version was already bumped.
-        if !has_column(&connection, "sessions", SCALE_COLUMN)? {
-            if let Err(error) = connection.execute_batch(&format!(
-                "ALTER TABLE sessions ADD COLUMN {SCALE_COLUMN} REAL;"
-            )) {
-                return Err(format!("database_unavailable error={error}"));
+        for (column, kind) in [(SCALE_COLUMN, "REAL"), (DPI_COLUMN, "INTEGER")] {
+            if !has_column(&connection, "sessions", column)? {
+                if let Err(error) = connection
+                    .execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {column} {kind};"))
+                {
+                    return Err(format!("database_unavailable error={error}"));
+                }
             }
         }
         if found < SCHEMA_VERSION {
@@ -132,8 +143,9 @@ impl Store {
             .execute(
                 "INSERT INTO sessions (
                      schema_version, mode, started_at_ms, duration_ms,
-                     hits, misses, accuracy, mean_reaction_ms, sensitivity_scale
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     hits, misses, accuracy, mean_reaction_ms, sensitivity_scale,
+                     monitor_dpi
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     SCHEMA_VERSION,
                     result.mode,
@@ -144,6 +156,7 @@ impl Store {
                     result.accuracy.map(f64::from),
                     result.mean_reaction_ms.map(|ms| ms as i64),
                     result.pixels_per_degree,
+                    record.monitor_dpi.map(i64::from),
                 ],
             )
             .map(|_| Stored::Inserted(self.connection.last_insert_rowid()))
@@ -156,7 +169,8 @@ impl Store {
             .connection
             .prepare(
                 "SELECT schema_version, mode, started_at_ms, duration_ms,
-                        hits, misses, accuracy, mean_reaction_ms, sensitivity_scale
+                        hits, misses, accuracy, mean_reaction_ms, sensitivity_scale,
+                        monitor_dpi
                  FROM sessions ORDER BY id",
             )
             .map_err(|error| format!("session_read_failed error={error}"))?;
@@ -172,6 +186,7 @@ impl Store {
                     accuracy: row.get(6)?,
                     mean_reaction_ms: row.get::<_, Option<i64>>(7)?.map(|ms| ms as u64),
                     sensitivity_scale: row.get(8)?,
+                    monitor_dpi: row.get::<_, Option<i64>>(9)?.map(|dpi| dpi as u32),
                 })
             })
             .map_err(|error| format!("session_read_failed error={error}"))?;
@@ -194,6 +209,9 @@ pub struct StoredSession {
     /// The session's scale; `None` for a row written before version 2, whose
     /// geometry is unknown and therefore not comparable.
     pub sensitivity_scale: Option<f64>,
+    /// The monitor DPI the session was trained on; `None` for a row written
+    /// before version 3.
+    pub monitor_dpi: Option<u32>,
 }
 
 /// The `user_version` of an open database.
@@ -244,6 +262,7 @@ mod tests {
         SessionRecord {
             result: result(hits, misses),
             started_at_ms: 1_700_000_000_000,
+            monitor_dpi: Some(144),
         }
     }
 
@@ -268,6 +287,17 @@ mod tests {
             row.sensitivity_scale,
             Some(crate::sensitivity::DEFAULT_PIXELS_PER_DEGREE)
         );
+        assert_eq!(row.monitor_dpi, Some(144));
+    }
+
+    #[test]
+    fn a_row_from_a_build_that_did_not_record_the_dpi_reads_back_without_one() {
+        let store = Store::in_memory().expect("in-memory store opens");
+        let mut unnamed = record(2, 1);
+        unnamed.monitor_dpi = None;
+        store.record(&unnamed).expect("write succeeds");
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows[0].monitor_dpi, None, "an unknown DPI stays unknown");
     }
 
     #[test]
@@ -375,6 +405,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().expect("parent exists"));
     }
 
+    /// Build a database exactly as version 2 left it: the scale column, the old
+    /// `user_version`, and one stored session with no DPI.
+    fn write_version_2_database(path: &Path) {
+        let connection = Connection::open(path).expect("version-2 database opens");
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE sessions (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     schema_version INTEGER NOT NULL,
+                     mode TEXT NOT NULL,
+                     started_at_ms INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL,
+                     hits INTEGER NOT NULL,
+                     misses INTEGER NOT NULL,
+                     accuracy REAL,
+                     mean_reaction_ms INTEGER,
+                     {SCALE_COLUMN} REAL
+                 );"
+            ))
+            .expect("version-2 schema applies");
+        connection
+            .pragma_update(None, "user_version", 2)
+            .expect("version is set");
+        connection
+            .execute(
+                "INSERT INTO sessions (
+                     schema_version, mode, started_at_ms, duration_ms,
+                     hits, misses, accuracy, mean_reaction_ms, sensitivity_scale
+                 ) VALUES (2, 'classic', 1700000000000, 12500, 7, 3, 0.7, 412, 70.0)",
+                [],
+            )
+            .expect("version-2 row writes");
+    }
+
+    #[test]
+    fn a_version_2_database_gains_the_dpi_column_without_losing_rows() {
+        let path = temp_database("migrate-v2");
+        write_version_2_database(&path);
+
+        let store = Store::open(&path).expect("the version-2 database migrates");
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].schema_version, 2, "the row keeps its own version");
+        assert_eq!(rows[0].sensitivity_scale, Some(70.0));
+        assert_eq!(
+            rows[0].monitor_dpi, None,
+            "a row written before the DPI existed has no DPI"
+        );
+
+        let connection = Connection::open(&path).expect("reopen");
+        assert_eq!(
+            user_version(&connection).expect("version readable"),
+            SCHEMA_VERSION
+        );
+        assert!(has_column(&connection, "sessions", DPI_COLUMN).expect("columns readable"));
+        drop(connection);
+        drop(store);
+
+        // New rows on the migrated file do carry the DPI.
+        let store = Store::open(&path).expect("the migrated database reopens");
+        store.record(&record(1, 0)).expect("write succeeds");
+        let rows = store.read_all().expect("read succeeds");
+        assert_eq!(rows[1].schema_version, SCHEMA_VERSION);
+        assert_eq!(rows[1].monitor_dpi, Some(144));
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent exists"));
+    }
+
     #[test]
     fn a_newer_database_is_reported_and_left_untouched() {
         let path = temp_database("future");
@@ -391,7 +489,7 @@ mod tests {
 
         let error = Store::open(&path).err().expect("the newer file is refused");
         assert_eq!(
-            error, "store_version_unsupported found=99 supported=2",
+            error, "store_version_unsupported found=99 supported=3",
             "the error names both versions"
         );
 

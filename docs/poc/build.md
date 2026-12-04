@@ -105,6 +105,37 @@ window list) is a normal exit. It unregisters both shortcuts, stores the session
 in progress, and removes the tray icon. To stop a stuck instance:
 `taskkill /F /IM aim-anywhere.exe`.
 
+### Multiple monitors and scaling
+
+The overlay occupies exactly one monitor: the one holding the foreground window
+when it is shown. If there is no foreground window it falls back to the monitor
+under the pointer, then to the primary one. The window is placed at that
+monitor's work area in physical pixels, so a monitor left of the primary one
+gets negative coordinates and the geometry still lands on the right screen.
+
+The work area is re-read on every show, and `WM_DISPLAYCHANGE` /
+`WM_DPICHANGED` are absorbed while the process is resident: a resolution change
+or a monitor being plugged in re-targets the overlay in place. A change that
+alters the effective scale (another DPI) ends the running session and stores it
+rather than mixing two geometries in one row; a change that leaves the scale
+alone keeps the session.
+
+Targets are sized with the profile scale corrected for the monitor DPI:
+
+```
+effective_pixels_per_degree = pixels_per_degree x dpi / 96
+```
+
+so a 150% monitor draws the same angular size 1.5x larger in pixels. Nothing is
+stretched by Windows in the process: the overlay asks for per-monitor-v2
+awareness and works in physical pixels, so `GetPixel` and click coordinates
+agree with what is on screen.
+
+To check this by hand, drag a window that has focus to the second monitor and
+press `Ctrl+Alt+Shift+A`: the overlay should appear there, not on the primary
+screen. The probe covers the same path automatically when the machine has a
+second monitor (see below).
+
 ### Event log
 
 The overlay appends to `%LOCALAPPDATA%\aim-anywhere\aim-anywhere.log`, the same
@@ -128,14 +159,19 @@ Useful lines:
 | Line | Meaning |
 | --- | --- |
 | `start pid=…` | process start |
-| `work_area left=… top=… right=… bottom=…` | the work area the layout is built for |
+| `dpi_awareness context=per-monitor-v2` / `dpi_awareness_failed error=…` | the DPI-awareness context the process asked for |
+| `monitor index=… device=… dpi=… primary=… work=l,t,r,b` | one line per monitor as reported by `EnumDisplayMonitors`, in physical pixels |
+| `monitor_chosen index=… device=… dpi=… primary=… work=…` | which monitor the overlay is about to occupy, and why (the foreground window's) |
+| `display_change_seen reason=displaychange\|dpichanged current=…` | a display message arrived while resident |
+| `display_change_failed reason=… error=…` | the monitor list could not be re-read; the overlay stays on its current monitor |
+| `display_changed reason=… from=<device>/<dpi> to=<device>/<dpi> work=… dpi=… effective_pixels_per_degree=… session=restarted\|ended\|kept\|idle` | the overlay re-targeted to another monitor or absorbed a change in place |
 | `hwnd=…` | overlay window handle |
 | `hotkeys_registered …` | both shortcuts were claimed |
 | `startup_failed reason=hotkey shortcut=… error=…` | a shortcut could not be claimed; the process exits |
 | `tray_installed` / `tray_failed stage=window\|icon` | notification icon registered (or why not) |
 | `tray_reinstalled reason=taskbar_created` | Explorer restarted; the icon was re-added |
 | `command source=hotkey\|tray name=…` | a shortcut or a tray item was applied |
-| `session_start … cm_per_360=… pixels_per_degree=… target_degrees=…` | a session began, at which scale, and where its first target is |
+| `session_start … cm_per_360=… pixels_per_degree=… dpi=… effective_pixels_per_degree=… target_degrees=…` | a session began, at which scale on which monitor DPI, and where its first target is |
 | `target x=… y=… r=…` | the current target; `r` is the scale-derived radius |
 | `profile_active name=… cm_per_360=… pixels_per_degree=… screen_degrees=… view_fraction=…` | the configured sensitivity profile resolved |
 | `profile_inactive reason=missing\|unusable parameter=…` | no usable profile; the built-in 70 px/degree scale is in effect |
@@ -145,7 +181,7 @@ Useful lines:
 | `paint_state … nonzero_pixels=… hud_hash=… hud_sens_hash=…` | the layered surface actually holds pixels; the two hashes cover the hit/accuracy lines and the cm/360° line separately |
 | `backdrop_captured … elapsed_ms=…` | the desktop snapshot behind the targets was taken and blurred |
 | `settings_written blur=… path=…` | the tray toggle changed the stored preference |
-| `session_end mode=… hits=… misses=… stored=…` | a session ended and whether it reached the database |
+| `session_end mode=… hits=… misses=… dpi=… stored=…` | a session ended, on which monitor DPI, and whether it reached the database |
 | `exit reason=close\|tray session_ended=…` | shutdown path |
 | `hotkeys_unregistered tray_removed=…` | shortcuts and icon released |
 | `process_exit …` | normal shutdown |
@@ -166,7 +202,22 @@ target\release\poc-verify.exe --log C:\Users\<you>\AppData\Local\Temp\poc-probe.
 The probe creates an ordinary top-level window, makes it foreground, starts the
 overlay, drives it through the shortcuts, and checks visibility, focus, pointer
 routing, session metrics, the backdrop, the tray and both exit paths. It exits
-`0` only when every check passes (currently 61).
+`0` only when every check passes (currently 68).
+
+When the machine has a second monitor, the probe adds four more checks: it
+moves its own window onto the secondary monitor, makes it foreground, shows the
+overlay again and asserts that the overlay moved there (matching that monitor's
+work area, including negative coordinates), that the target landed inside it,
+and that a click there counts as a hit. It then reads the stored row back and
+asserts it carries the monitor DPI. On a single-monitor machine those checks are
+reported as failures with `this machine has a single monitor` as the detail:
+they are part of the acceptance record, not something to be skipped silently.
+
+A synthetic display change is absorbed rather than ignored, and the probe checks
+both messages: `WM_DISPLAYCHANGE` is posted, while `WM_DPICHANGED` has to be
+*sent* — it is a synchronous-only message that carries a `RECT*`, so posting it
+fails with `ERROR_MESSAGE_SYNC_ONLY` and sending it with a null pointer is
+dropped before dispatch.
 
 One run of the probe covers several overlays: the base scenario, one without the
 backdrop, one driven and exited through the tray, and one pair that trains at a
