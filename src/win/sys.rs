@@ -1,11 +1,12 @@
 //! DPI awareness and monitor geometry.
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -178,4 +179,27 @@ fn monitor_info(handle: HMONITOR) -> Option<MONITORINFO> {
     unsafe { GetMonitorInfoW(handle, &mut info) }
         .as_bool()
         .then_some(info)
+}
+
+/// How far local time is ahead of UTC, in minutes, right now.
+///
+/// Two readings taken a fraction apart: the arithmetic that turns them into an
+/// offset lives in [`crate::history`] so it can be tested at any fixed offset.
+/// A machine whose clock changes between the two calls reports a wrong offset
+/// for this view only, which is why real time zones are read this way rather
+/// than from the stored session.
+pub fn local_offset_minutes() -> i32 {
+    let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    crate::history::offset_minutes(clock(local), clock(utc))
+}
+
+fn clock(time: SYSTEMTIME) -> crate::history::WallClock {
+    crate::history::WallClock {
+        year: i64::from(time.wYear),
+        month: u32::from(time.wMonth),
+        day: u32::from(time.wDay),
+        hour: u32::from(time.wHour),
+        minute: u32::from(time.wMinute),
+        second: u32::from(time.wSecond),
+    }
 }

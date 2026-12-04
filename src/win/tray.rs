@@ -36,8 +36,10 @@ const TRAY_CALLBACK: u32 = WM_APP + 1;
 pub const MENU_TOGGLE_SHOW: usize = 1;
 pub const MENU_TOGGLE_PAUSE: usize = 2;
 pub const MENU_TOGGLE_BLUR: usize = 3;
-pub const MENU_OPEN_DATA: usize = 4;
-pub const MENU_EXIT: usize = 5;
+pub const MENU_HISTORY: usize = 4;
+pub const MENU_EXPORT: usize = 5;
+pub const MENU_OPEN_DATA: usize = 6;
+pub const MENU_EXIT: usize = 7;
 
 /// Window handle of the tray window, in an `AtomicUsize` because `HWND` is a
 /// raw pointer and statics need `Sync`.
@@ -172,7 +174,7 @@ fn show_menu(hwnd: HWND) {
     };
     // Built fresh on every popup: the menu is the state, so there is no second
     // copy of it to keep in sync.
-    let entries: [(usize, &str, u32); 5] = [
+    let entries: [(usize, &str, u32); 7] = [
         (MENU_TOGGLE_SHOW, show, 0),
         // Pausing nothing is not an action worth offering.
         (
@@ -185,12 +187,16 @@ fn show_menu(hwnd: HWND) {
             "模糊背景",
             if state.blur { MF_CHECKED.0 } else { 0 },
         ),
+        (MENU_HISTORY, "训练记录...", 0),
+        (MENU_EXPORT, "导出训练记录", 0),
         (MENU_OPEN_DATA, "打开数据文件夹", 0),
         (MENU_EXIT, "退出", 0),
     ];
     unsafe {
+        // A separator opens each group: training settings, results, exit.
+        let separators = [3usize, 5, 6];
         for (index, (id, label, extra)) in entries.iter().enumerate() {
-            if index == 3 {
+            if separators.contains(&index) {
                 let _ = AppendMenuW(menu, MENU_ITEM_SEPARATOR, 0, PCWSTR::null());
             }
             let flags =
@@ -232,6 +238,8 @@ fn command_from_menu_id(id: usize) -> Option<Command> {
         MENU_TOGGLE_SHOW => Some(Command::ToggleShow),
         MENU_TOGGLE_PAUSE => Some(Command::TogglePause),
         MENU_TOGGLE_BLUR => Some(Command::ToggleBlur),
+        MENU_HISTORY => Some(Command::OpenHistory),
+        MENU_EXPORT => Some(Command::ExportHistory),
         MENU_OPEN_DATA => Some(Command::OpenDataFolder),
         MENU_EXIT => Some(Command::Exit),
         _ => None,

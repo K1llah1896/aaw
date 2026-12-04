@@ -621,6 +621,101 @@ logic job is Linux). The module boundary, not the logic, was the defect.
 - Processor-time sampling comes from `GetProcessTimes` on a hidden overlay; a
   timer or a polling loop that only fires while visible would not be seen here.
 
+## Session history: review and export what was trained
+
+### What changed
+
+- The tray menu gained two items: 训练记录… opens a window listing every stored
+  session (newest first), and 导出训练记录 writes `sessions.csv` next to the
+  database and opens it.
+- The list is one `LISTBOX` inside an ordinary top-level window, filled from the
+  database connection the overlay already holds. Nothing is re-read at display
+  time and nothing is cached between openings.
+- Rows this build cannot interpret are shown rather than hidden: a missing
+  accuracy, reaction time, scale or DPI prints as `-` instead of a guessed value.
+  An empty store and an unreadable store each get a sentence, not an empty box.
+- Reviewing is read-only. Opening the list and exporting it twice leaves the
+  database's bytes and `config.json` untouched - measured by comparing both
+  before and after, not assumed.
+- A session running when the window opens is paused by the existing
+  foreground-change rule, not ended. Closing the window does not resume it.
+- Two supporting changes were needed in the resident runtime: a foreground
+  assertion for the same window is now ignored (applications that re-assert
+  themselves many times a second would otherwise keep a session paused for no
+  reason the user can see), and `pause reason=foreground` now names the window
+  handle and class so the log says which application interrupted training.
+
+### Automated evidence
+
+`poc-verify.exe` now reports 88 checks, all passing in one debug run and one
+release run (`probe summary passed=88 failed=0` both times). The history section
+drives its own overlay with a throwaway `AIM_ANYWHERE_DATA_DIR`:
+
+| Check | Debug detail |
+| --- | --- |
+| `history-export-writes-csv` | `rows=2 file_lines=3 matches_formatter=true`, header `started_at,mode,hits,misses,accuracy,mean_reaction_ms,duration_ms,sensitivity_scale,monitor_dpi` |
+| `history-export-replaces-previous` | a stale `sessions.csv` was seeded first: `seeded=true stale_present=false` |
+| `history-window-opens` | `list_rows=2 stored_rows=2`, `history_shown window=… rows=2 state=rows` |
+| `history-lists-newest-first` | `first="2026-12-04 17:36  classic  1/2  准确率 33%  反应 490 ms  0:00  70.0 px/deg  96 dpi  3 次尝试"`, `second="… 0/1  准确率 0%  反应 - … 1 次尝试"`, `distinct=true` |
+| `history-reuses-its-window` | `windows=1 handles=2 shown=true` |
+| `history-pauses-running-session` | `running=true paused=true sessions_ended=0` |
+| `history-close-keeps-paused` | `closed=true resume_lines=0 still_paused=true` |
+| `history-read-is-read-only` | `database_bytes=12288 unchanged=true config_created=false` |
+| `history-export-keeps-shortcuts-working` | `Ctrl+Alt+Shift+A answered after the export` |
+| `history-export-with-no-sessions` | `exported=true lines=1` (header only) |
+| `history-empty-is-stated` | `rows=0 state=empty`, body `还没有训练记录。按 Ctrl+Alt+Shift+A 显示叠加层开始训练。` |
+| `history-unavailable-is-stated` | `stage=read error=no database open`, body `训练记录暂时无法读取。原因见日志：no database open` |
+
+The window's contents are read back from the control itself (`LB_GETCOUNT` and
+`LB_GETTEXT`), and each line is compared with `history::format_row` for the row
+read straight out of the database, so the check is about what is on screen and
+not about what the program believes it wrote. The two training sessions differ by
+a recorded hit, because a stray click on the desktop can add a miss to either of
+them but cannot remove a hit.
+
+### Defect found during this phase
+
+The history window did not become the foreground window when opened from the
+tray: `SetForegroundWindow` from a process that is not already foreground is
+*allowed* but ignored on this machine, so no `EVENT_MIN_FOREGROUND` arrived and a
+running session kept capturing clicks behind the window. The window now raises
+itself through `AttachThreadInput` (`BringWindowToTop`, then
+`SetForegroundWindow`) and logs `history_activated window=… attached=true
+raised=true`. This is not a hypothetical: the first run of the phase reported
+`history-pauses-running-session (running=true paused=false sessions_ended=0)`.
+
+The phase also exposed how much the automated checks depended on the probe's own
+window staying in front. Weixin (class `Qt51514QWindowIcon`) owns
+`Ctrl+Alt+A` and WeCom (`WeWorkWindow`) takes the foreground when it is invoked,
+so a synthetic `Ctrl+Alt+Shift+A` could steal the foreground mid-run and pause
+training for reasons that have nothing to do with the product. Six runs in a row
+failed in six different places before that was understood. The probe now
+re-streams its own window to the foreground and resumes capture before every
+check that needs it, and reports `pause reason=foreground window=… class=…` so a
+real interruption is visible in the log rather than guessed at.
+
+### Known limitation
+
+- Row times are formatted with the machine's *current* UTC offset, not the offset
+  that applied when the session ran. Across a daylight-saving change, sessions
+  recorded on the other side of it are shown one hour off. Fixing it means
+  storing the offset per row, which is a schema change and belongs with the
+  release-preparation phase rather than here.
+
+### Not covered
+
+- The LISTBOX is filled, with the stock GUI font, at the default size. Its
+  legibility at a high DPI scale or at a large row count (thousands of sessions)
+  was not measured; the checklist has a manual step for the first two sessions
+  only.
+- Export opens the file with `ShellExecuteW`'s `open` verb, which needs a
+  registered handler for `.csv`. A machine without one shows the
+  `history_export_failed stage=reveal` message box; that path was verified by
+  code inspection, not by removing the handler.
+- Mouse interaction with the list (scrolling, selecting a row) is untouched by
+  the probe: it asserts contents and window reuse, not the control's own
+  behaviour.
+
 ## Known limitations observed
 
 - Packaged Store applications (Notepad on Windows 11) do not expose their window
@@ -649,7 +744,8 @@ logic job is Linux). The module boundary, not the logic, was the defect.
 ## Verdict
 
 Go for the Classic training phase, the sensitivity projection, display
-adaptation and the resident runtime (all implemented; see the sections above). The named browser (Chrome) and editor (Zed)
+adaptation, the resident runtime and session history (all implemented; see the
+sections above). The named browser (Chrome) and editor (Zed)
 confirmation is recorded above: the overlay appears above both, takes no focus,
 and keeps their focused child window focused across hide and show. The behaviour the
 product depends on — a transparent, topmost, non-activating overlay whose

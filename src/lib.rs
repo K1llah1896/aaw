@@ -6,6 +6,7 @@
 pub mod blur;
 pub mod display;
 pub mod geometry;
+pub mod history;
 pub mod hotkeys;
 pub mod hud;
 pub mod log;

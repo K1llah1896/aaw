@@ -88,6 +88,8 @@ shortcut:
 | Show overlay / Hide overlay | same as `Ctrl+Alt+Shift+A` |
 | Pause training / Resume training | same as `Ctrl+Alt+Shift+P`; greyed out while the overlay is hidden |
 | Blur the desktop behind targets | toggles `overlay.blur` and writes the choice to `config.json` |
+| 训练记录… | opens the history window: one line per stored session, newest first |
+| 导出训练记录 | writes `sessions.csv` next to the database and opens it |
 | Open data folder | opens `%LOCALAPPDATA%\aim-anywhere` in Explorer |
 | Exit | ends a running session, stores it, releases the shortcuts and removes the icon |
 
@@ -191,7 +193,8 @@ Useful lines:
 | `profile_inactive reason=missing\|unusable parameter=…` | no usable profile; the built-in 70 px/degree scale is in effect |
 | `scale_limited reason=minimum\|maximum pixels_per_degree=… radius=…` | a bound clamped the radius the scale asked for |
 | `hit …` / `miss …` | click bookkeeping for the current session |
-| `pause reason=shortcut\|foreground` | why capture stopped |
+| `pause reason=shortcut` | the pause shortcut stopped capture |
+| `pause reason=foreground window=… class=…` | another window took the foreground: capture stopped, and the class name says which window did it. A repeat assertion for the same window is ignored, so an application that re-asserts itself many times a second cannot keep a session paused |
 | `paint_state … nonzero_pixels=… hud_hash=… hud_sens_hash=…` | the layered surface actually holds pixels; the two hashes cover the hit/accuracy lines and the cm/360° line separately |
 | `backdrop_captured … elapsed_ms=…` | the desktop snapshot behind the targets was taken and blurred |
 | `settings_written blur=… path=…` | the tray toggle changed the stored preference |
@@ -205,6 +208,14 @@ Useful lines:
 | `panic_test_hook enabled=1 message_id=…` | `AIM_ANYWHERE_ALLOW_PANIC_TEST=1` armed the test message (probe only) |
 | `log_rotated bytes=… limit=…` | the log moved to `aim-anywhere.log.old` and continued in a fresh file |
 | `log_rotate_failed error=…` | the move failed; the writer kept appending to the current file |
+| `history_shown window=… rows=… state=rows\|empty\|unavailable` | the history window was filled (`state=unavailable` carries `reason=…`) |
+| `history_filled window=… lines=…` | the list was rebuilt for an already open window |
+| `history_activated window=… attached=… raised=…` | the history window could not take the foreground directly and was raised through `AttachThreadInput` |
+| `history_window_failed error=…` | the history window could not be created; the resident run continues |
+| `history_closed window=…` | `WM_CLOSE` destroyed the window (`HISTORY_HWND` cleared) |
+| `history_exported rows=… path=…` | `sessions.csv` was written and replaced the previous one |
+| `history_export_failed stage=read\|write\|reveal error=…` | the export stopped at that stage; the message box names the stage |
+| `history_export_reveal_skipped reason=headless` | the file was written but not opened (`AIM_ANYWHERE_HEADLESS=1`) |
 | `hotkeys_unregistered tray_removed=…` | shortcuts and icon released |
 | `process_exit …` | normal shutdown |
 
@@ -242,7 +253,7 @@ target\release\poc-verify.exe --log C:\Users\<you>\AppData\Local\Temp\poc-probe.
 The probe creates an ordinary top-level window, makes it foreground, starts the
 overlay, drives it through the shortcuts, and checks visibility, focus, pointer
 routing, session metrics, the backdrop, the tray and both exit paths. It exits
-`0` only when every check passes (currently 76).
+`0` only when every check passes (currently 88).
 
 When the machine has a second monitor, the probe adds four more checks: it
 moves its own window onto the secondary monitor, makes it foreground, shows the
@@ -299,7 +310,26 @@ Three groups of checks are about the resident run rather than about a session:
 - Resource budgets: ten show/hide cycles must not grow GDI or USER object counts
   by more than four each, the working set after cycle 10 must stay within 4 MiB
   of cycle 3, and the processor time of a hidden, idle overlay must grow by less
-  than 50 ms over three seconds.
+  than 50 ms over three seconds. The working set is sampled while the overlay is
+  hidden, because the blurred snapshot is a multi-megabyte buffer whose presence
+  would otherwise depend on which phase the sample landed in.
+
+The last run is about the history surface, and it drives a second overlay of its
+own with a throwaway data directory:
+
+- Two sessions are trained (one hit and two misses, then one miss) so the two
+  stored rows differ in their text; a stray click on the desktop can add a miss
+  but cannot remove a recorded hit.
+- The export is written after seeding a stale `sessions.csv`, so it proves the
+  file is replaced rather than appended to. Its text is compared with
+  `history::csv` for the rows read straight out of the database.
+- The window is opened twice to prove the handle is reused, its list is read back
+  with `LB_GETCOUNT`/`LB_GETTEXT` and compared with `history::format_row`, and a
+  session started from the tray is then paused rather than ended by opening it.
+- A second and third overlay report the empty case (`state=empty`) and the
+  unreadable case (`state=unavailable`, with `AIM_ANYWHERE_DATA_DIR` pointing at
+  a path whose parent is a file). The database's bytes are compared before and
+  after opening and exporting, so the read-only promise is measured, not assumed.
 
 The probe never moves the mouse and never injects input: routing is checked
 with `WM_NCHITTEST` and `WindowFromPoint`, and interaction bookkeeping with a

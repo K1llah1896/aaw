@@ -37,13 +37,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowRect, IsWindowVisible, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ULW_ALPHA,
+    WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::display::{self, Monitor};
@@ -116,6 +117,11 @@ struct App {
     log: EventLog,
     store: Option<Store>,
     started_at_ms: u64,
+    /// The window that held the foreground when the current session started, or
+    /// the last one it moved to. Repeats are ignored: some applications reassert
+    /// the foreground many times a second, and each assertion would otherwise
+    /// pause a session that the user never interrupted.
+    last_foreground: isize,
     epoch: Instant,
 }
 
@@ -168,6 +174,10 @@ pub enum Command {
     TogglePause,
     /// Turn the blurred backdrop on or off and remember the choice.
     ToggleBlur,
+    /// Open the window that lists the stored training sessions.
+    OpenHistory,
+    /// Write every stored session to a CSV file and reveal it.
+    ExportHistory,
     /// Open the profile directory in the file manager.
     OpenDataFolder,
     /// End the session and quit.
@@ -180,6 +190,8 @@ impl Command {
             Command::ToggleShow => "toggle_show",
             Command::TogglePause => "toggle_pause",
             Command::ToggleBlur => "toggle_blur",
+            Command::OpenHistory => "open_history",
+            Command::ExportHistory => "export_history",
             Command::OpenDataFolder => "open_data_folder",
             Command::Exit => "exit",
         }
@@ -320,6 +332,7 @@ pub fn run() -> AnyResult<()> {
         log,
         store,
         started_at_ms: 0,
+        last_foreground: 0,
         epoch: Instant::now(),
     }))
     .map_err(|_| "overlay state was already initialised")?;
@@ -521,8 +534,12 @@ pub fn menu_state() -> Option<MenuState> {
 }
 
 /// Show a message box, unless the caller is a headless run (the probe).
+fn headless() -> bool {
+    std::env::var_os("AIM_ANYWHERE_HEADLESS").is_some_and(|value| value == "1")
+}
+
 fn notify_user(message: &str) {
-    let headless = std::env::var_os("AIM_ANYWHERE_HEADLESS").is_some_and(|value| value == "1");
+    let headless = headless();
     if headless {
         eprintln!("{message}");
         return;
@@ -713,6 +730,20 @@ fn release_foreground_watch() -> bool {
     true
 }
 
+/// The foreground window as a raw handle value, which is all this module needs.
+fn foreground_window_raw() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// A window's class name, for the log: it says *what* took the foreground, which
+/// is the difference between "the user switched to their editor" and "a
+/// notification window appeared".
+unsafe fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 128];
+    let length = GetClassNameW(hwnd, &mut buffer).max(0) as usize;
+    String::from_utf16_lossy(&buffer[..length])
+}
+
 unsafe extern "system" fn foreground_changed(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -729,9 +760,20 @@ unsafe extern "system" fn foreground_changed(
     if !app.capturing() {
         return;
     }
+    let window = unsafe { GetForegroundWindow() };
+    let raw = window.0 as isize;
+    if raw == app.hwnd.0 as isize || raw == app.last_foreground {
+        // Our own overlay, or the same window asserting itself again: neither is
+        // the user moving to another application.
+        return;
+    }
+    app.last_foreground = raw;
     let now = app.now_ms();
     app.session.pause(now);
-    app.log.event("pause reason=foreground");
+    app.log.event(&format!(
+        "pause reason=foreground window={raw} class={}",
+        unsafe { window_class(window) }
+    ));
     app.log_state();
     drop(app);
     sync_window();
@@ -996,8 +1038,16 @@ fn handle_hotkey(hotkey: i32) {
 pub fn handle_command(source: &str, command: Command) {
     log_event(&format!("command source={source} name={}", command.name()));
     match command {
-        // These two touch the shell and the window manager rather than the
-        // training state, so they run without the state lock.
+        // These touch the shell, the window manager, or a read-only view of the
+        // store rather than the training state, so they never hold its lock.
+        Command::OpenHistory => {
+            open_history();
+            return;
+        }
+        Command::ExportHistory => {
+            export_history();
+            return;
+        }
         Command::OpenDataFolder => {
             open_data_folder();
             return;
@@ -1081,7 +1131,8 @@ fn apply(app: &mut App, command: Command) {
                 }
             }
         }
-        Command::OpenDataFolder | Command::Exit => {}
+        Command::OpenHistory | Command::ExportHistory | Command::OpenDataFolder | Command::Exit => {
+        }
     }
 }
 
@@ -1093,6 +1144,102 @@ fn request_exit() {
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Open the history window over the stored sessions.
+///
+/// The rows are read first, so the window can report "nothing stored" and
+/// "cannot read" differently, and the lock is released before the window is
+/// created: drawing must never wait on a session.
+fn open_history() {
+    let offset = sys::local_offset_minutes();
+    let rows = stored_rows();
+    crate::win::history::show(rows, offset);
+}
+
+/// The stored sessions, as the overlay's own connection sees them.
+fn stored_rows() -> crate::history::StoredRows {
+    let Some(app) = APP.get() else {
+        return crate::history::StoredRows::Unavailable("no overlay state".to_string());
+    };
+    crate::resilience::with_lock(app, |app| crate::history::rows(app.store.as_ref()))
+}
+
+/// Write every stored session to `sessions.csv` and reveal the file.
+///
+/// The file is written and renamed before anything is opened, so a machine with
+/// no `.csv` handler still ends up with the export. The reveal runs after the
+/// lock is released, so a slow shell cannot hold up a shortcut.
+fn export_history() {
+    let offset = sys::local_offset_minutes();
+    let rows = stored_rows();
+    let Some(dir) = paths::data_dir() else {
+        let error = "no profile directory on this machine";
+        log_event(&format!("history_export_failed stage=read error={error}"));
+        notify_user("导出失败：这台机器上没有可用的数据目录。");
+        return;
+    };
+    let path = dir.join("sessions.csv");
+    let written: Result<(), (String, String)> = match &rows {
+        crate::history::StoredRows::Unavailable(reason) => {
+            Err(("read".to_string(), reason.clone()))
+        }
+        stored => {
+            let text = crate::history::csv(stored.rows(), offset);
+            let temporary = dir.join("sessions.csv.tmp");
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&temporary, text))
+                .and_then(|()| std::fs::rename(&temporary, &path))
+                .map_err(|error| ("write".to_string(), error.to_string()))
+        }
+    };
+    if let Err((stage, error)) = written {
+        log_event(&format!(
+            "history_export_failed stage={stage} error={error}"
+        ));
+        notify_user("导出训练记录失败，原因见日志。");
+        return;
+    }
+    log_event(&format!(
+        "history_exported rows={} path={}",
+        rows.len(),
+        path.display()
+    ));
+    // The probe runs headless: revealing the file would open a spreadsheet and
+    // steal the foreground the probe is using, so the same switch that silences
+    // message boxes also skips the reveal.
+    if headless() {
+        log_event("history_export_reveal_skipped reason=headless");
+        return;
+    }
+    if let Err(error) = reveal(&path) {
+        log_event(&format!("history_export_failed stage=reveal error={error}"));
+        notify_user("训练记录已导出，但无法用默认程序打开。");
+    }
+}
+
+/// Ask the shell to open a file with whatever handles its type.
+fn reveal(path: &std::path::Path) -> AnyResult<()> {
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &windows::core::HSTRING::from(path.to_string_lossy().as_ref()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(format!("ShellExecuteW failed with {}", result.0 as isize).into());
+    }
+    Ok(())
+}
+
+/// Show a message to the user, honouring headless mode. Shared with the history
+/// window, which reports its own failures.
+pub(crate) fn notify(message: &str) {
+    notify_user(message);
 }
 
 fn open_data_folder() {
@@ -1275,6 +1422,9 @@ impl App {
         }
         self.started_at_ms = unix_ms();
         self.backdrop = None;
+        // Recorded here so a repeat assertion for this same window is not
+        // mistaken for the user moving to another application.
+        self.last_foreground = foreground_window_raw();
         let cm_per_360 = self
             .scale
             .cm_per_360
@@ -1564,16 +1714,22 @@ impl App {
     fn apply_visibility(&mut self, visible: bool) -> windows::core::Result<()> {
         unsafe {
             if visible {
+                let was_visible = IsWindowVisible(self.hwnd).as_bool();
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )?;
+                // Raised only when the window becomes visible: re-asserting the
+                // topmost position on every repaint would lift the overlay above
+                // the history window the user just opened.
+                if !was_visible {
+                    SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )?;
+                }
             } else {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }

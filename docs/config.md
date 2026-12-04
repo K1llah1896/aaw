@@ -191,3 +191,31 @@ SQLite（内置编译的 `rusqlite`，不依赖系统安装的库），目录不
 补列这一步不只看版本号，还会实际查一次表结构：版本号已经被写成 `3`、但列没补上的文件也能被修好。
 
 `sensitivity_scale` 为 `NULL` 的行来自更早的版本：那时还没有灵敏度投影，这些局的几何不可比，程序不会替它们编一个尺度。`monitor_dpi` 为 `NULL` 的行同理：写入时还没记录显示器，程序不会替它们猜一个。
+
+## 导出文件
+
+托盘菜单的「导出训练记录」把上表的内容写成 CSV，放在数据库旁边：
+
+```
+%LOCALAPPDATA%\aim-anywhere\sessions.csv
+```
+
+表头固定，列顺序与 `sessions` 表一致：
+
+| 列 | 来源 | 未知时 |
+|---|---|---|
+| `started_at` | `started_at_ms` 按当前时区偏移格式化成 `YYYY-MM-DD HH:MM` | 不会未知 |
+| `mode` | `mode` | 不会未知 |
+| `hits` | `hits` | 不会未知 |
+| `misses` | `misses` | 不会未知 |
+| `accuracy` | `accuracy`，六位有效数字 | 空字段 |
+| `mean_reaction_ms` | `mean_reaction_ms` | 空字段 |
+| `duration_ms` | `duration_ms` | 不会未知 |
+| `sensitivity_scale` | `sensitivity_scale` | 空字段 |
+| `monitor_dpi` | `monitor_dpi` | 空字段 |
+
+未知值写空字段而不是 `-`，这样表格软件会把它们当成缺失数据，而不是一个字符串。`mode` 里如果出现逗号、引号或换行，整个字段会加双引号，内部的双引号写两遍。
+
+写入方式和配置文件一样：先写 `sessions.csv.tmp`，成功后 `rename` 覆盖 `sessions.csv`。所以上一次导出的内容会整份被替换，不会残留旧行；中途被杀就只剩下那份 `.tmp`，`sessions.csv` 还是上一次的完整文件。导出成功后程序会打开这个文件（`ShellExecuteW` 的 `open` 动词）；无头模式下跳过这一步，日志记 `history_export_reveal_skipped reason=headless`。
+
+导出只读数据库，不改它：同一份数据导出多少次，`sessions.db` 的字节都不变。

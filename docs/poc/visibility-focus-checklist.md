@@ -120,7 +120,7 @@ Result: pass / fail. Notes:
 
 ## 10. Tray and residency
 
-1. Right-click the tray icon with the overlay hidden: confirm all five items are
+1. Right-click the tray icon with the overlay hidden: confirm all seven items are
    present and that Pause is greyed out.
 2. Show the overlay, open the menu again: confirm Pause is now enabled and the
    blur item shows a checkmark.
@@ -245,7 +245,35 @@ rotation point.
 
 Result: pass / fail. Notes:
 
-## 14. Known exclusions (do not record as failures)
+## 14. Reviewing the history
+
+1. Train two short sessions in a row (show, click a few times, hide). Then open
+   the tray menu and choose 训练记录…: the window lists the later session first,
+   with its start time, mode, hits/misses, accuracy, mean reaction time, length,
+   scale and monitor DPI.
+2. Open the item again while the window is already on screen: the same window
+   comes forward with the list rebuilt, not a second window.
+3. Start training (show the overlay), then open the history window from the
+   tray: training must pause, not end. Close the window and confirm it stays
+   paused — closing must not silently resume capture.
+4. Choose 导出训练记录: `sessions.csv` appears next to `sessions.db`, opens in
+   your spreadsheet of choice, and holds one line per stored session in storage
+   order. Export again and confirm the file is the same size, not doubled.
+5. Empty the data directory (or point `AIM_ANYWHERE_DATA_DIR` at a fresh
+   directory) and open the history window: it states that nothing has been
+   trained yet instead of showing an empty list. Point the variable at a path
+   whose parent is a file and confirm the window states that the records cannot
+   be read, naming the log for the reason.
+6. Note the size and timestamp of `sessions.db`, then open the list and export
+   twice: neither changes. `config.json` is not created by reviewing either.
+
+Expected: the list matches the database, the same window is reused, a running
+session pauses rather than ends, the empty and unreadable cases say so in words,
+and reviewing writes nothing.
+
+Result: pass / fail. Notes:
+
+## 15. Known exclusions (do not record as failures)
 
 - exclusive-fullscreen games: not supported in this phase;
 - UAC secure desktop, lock screen, and login screen: not supported;
@@ -257,7 +285,7 @@ Result: pass / fail. Notes:
 - monitors with mixed orientation (portrait) are covered by the work-area rules
   rather than by a dedicated checklist step.
 
-## 15. Verdict
+## 16. Verdict
 
 - Scenarios passed:
 - Scenarios failed or blocked:

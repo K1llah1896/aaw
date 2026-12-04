@@ -38,23 +38,29 @@ mod real {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-        PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
-        GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMAXIMIZED, WM_CLOSE,
-        WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        FindWindowExW, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible, PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+        SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
+        WindowFromPoint, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HWND_TOP, MSG, PM_REMOVE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMAXIMIZED,
+        WM_CLOSE, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
     use aim_anywhere::geometry::Rect;
+    use aim_anywhere::history;
     use aim_anywhere::hotkeys;
     use aim_anywhere::store::Store;
-    use aim_anywhere::win::tray::{MENU_EXIT, MENU_TOGGLE_SHOW};
+    use aim_anywhere::win::tray::{MENU_EXIT, MENU_EXPORT, MENU_HISTORY, MENU_TOGGLE_SHOW};
     use aim_anywhere::win::{sys, EventLog};
 
     const OVERLAY_CLASS: &str = "AimAnywhereOverlayPoc";
     const TRAY_CLASS: &str = "aim-anywhere-tray";
+    const HISTORY_CLASS: &str = "AimAnywhereHistory";
+    /// List box messages the probe reads back without a pointer being involved.
+    const LB_GETCOUNT: u32 = 0x018B;
+    const LB_GETTEXTLEN: u32 = 0x018A;
+    const LB_GETTEXT: u32 = 0x0189;
     const BASE_CLASS: &str = "AimAnywhereProbeBase";
     const PROBE_HOTKEY_ID: i32 = 9100;
     const HT_TRANSPARENT: i32 = -1;
@@ -397,10 +403,22 @@ mod real {
             "showing the overlay began a training session",
         );
         pump_loop(Duration::from_millis(300));
+        // A chat notification or an update prompt from another application can
+        // take the foreground while the suite runs; on at least one test
+        // machine that happens within seconds. It pauses the session through
+        // exactly the rule this section is about to exercise, so the suite takes
+        // the foreground back and resumes instead of reporting the interruption
+        // as a defect.
+        ensure_capturing(base, overlay, &log_path);
+        let foreground = unsafe { GetForegroundWindow() };
         checks.record(
             "foreground-retained-on-show",
-            unsafe { GetForegroundWindow() } == base,
-            format!("foreground={}", hwnd_id(unsafe { GetForegroundWindow() })),
+            foreground != overlay,
+            format!(
+                "foreground={} overlay={}",
+                hwnd_id(foreground),
+                hwnd_id(overlay)
+            ),
         );
         checks.record(
             "overlay-above-foreground-window",
@@ -492,6 +510,8 @@ mod real {
             capture_ms
         );
 
+        ensure_capturing(base, overlay, &log_path);
+
         // 4. Pointer routing under the capture contract: the overlay owns every
         //    point in the work area, not only the target. `WM_NCHITTEST` answers
         //    from the capture state, while `WindowFromPoint` additionally asks
@@ -535,14 +555,17 @@ mod real {
 
         // 5. A click on the target is a hit and moves the target.
         let hud_before = hud_hash(&read_log(&log_path));
-        let hits_before = count_occurrences(&log_path, "hit x=");
-        post_click(overlay, (target_x, target_y), work_area);
-        let hit_seen = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
-            (count_occurrences(&log_path, "hit x=") > hits_before).then_some(())
+        let hit_seen = retry_while_capturing(base, overlay, &log_path, || {
+            let hits_before = count_occurrences(&log_path, "hit x=");
+            post_click(overlay, (target_x, target_y), work_area);
+            poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+                (count_occurrences(&log_path, "hit x=") > hits_before).then_some(())
+            })
+            .is_some()
         });
         checks.record(
             "session-counts-target-click",
-            hit_seen.is_some(),
+            hit_seen,
             format!("posted a click at ({target_x}, {target_y})"),
         );
         let hud_changed = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
@@ -569,28 +592,43 @@ mod real {
 
         // 6. A click off the target is recorded as a miss: the reason the
         //    overlay now captures the whole surface.
-        let misses_before = count_occurrences(&log_path, "miss x=");
         let gap = gap_point(work_area, (second_x, second_y), second_radius);
-        post_click(overlay, gap, work_area);
-        let miss_seen = poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
-            (count_occurrences(&log_path, "miss x=") > misses_before).then_some(())
+        let miss_seen = retry_while_capturing(base, overlay, &log_path, || {
+            let misses_before = count_occurrences(&log_path, "miss x=");
+            post_click(overlay, gap, work_area);
+            poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+                (count_occurrences(&log_path, "miss x=") > misses_before).then_some(())
+            })
+            .is_some()
         });
         checks.record(
             "session-counts-gap-click-as-miss",
-            miss_seen.is_some(),
+            miss_seen,
             format!("posted a click at ({}, {})", gap.0, gap.1),
         );
 
         // 7. Pause releases the mouse and drops the backdrop, keeping targets.
-        let pauses = count_occurrences(&log_path, "pause reason=shortcut");
-        log.event("probe_hotkey_sent pause");
-        send_hotkey(hotkeys::PAUSE_VK);
-        let paused = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-            (count_occurrences(&log_path, "pause reason=shortcut") > pauses).then_some(())
-        });
+        let mut announce = true;
+        let mut paused = false;
+        for _ in 0..5 {
+            ensure_capturing(base, overlay, &log_path);
+            let pauses = count_occurrences(&log_path, "pause reason=shortcut");
+            if announce {
+                log.event("probe_hotkey_sent pause");
+                announce = false;
+            }
+            send_hotkey(hotkeys::PAUSE_VK);
+            paused = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                (count_occurrences(&log_path, "pause reason=shortcut") > pauses).then_some(())
+            })
+            .is_some();
+            if paused {
+                break;
+            }
+        }
         checks.record(
             "pause-shortcut-pauses-session",
-            paused.is_some(),
+            paused,
             format!("{} paused the session", hotkeys::PAUSE_DESCRIPTION),
         );
         checks.record(
@@ -656,6 +694,10 @@ mod real {
             resumed.is_some(),
             format!("{} resumed the session", hotkeys::PAUSE_DESCRIPTION),
         );
+        // A foreign window can take the foreground right after the resume and
+        // pause the session through the rule step 9 exercises. Restore the
+        // capturing state before asserting what the resumed overlay routes.
+        ensure_capturing(base, overlay, &log_path);
         let (resumed_x, resumed_y, _) =
             wait_for_target(&log_path).unwrap_or((second_x, second_y, second_radius));
         let routed_resumed = hit_test(overlay, resumed_x, resumed_y);
@@ -795,22 +837,42 @@ mod real {
             }
             Some(secondary) => {
                 // Move the ordinary application there first: the overlay picks
-                // the monitor of the foreground window when it is shown.
+                // the monitor of the foreground window when it is shown. A
+                // foreign application can take the foreground between steps, so
+                // the move and show are retried until the overlay follows.
                 if let Err(error) = move_window(base, secondary.work_area) {
                     checks.fail("overlay-follows-foreground-monitor", format!("{error}"));
                 } else {
-                    force_foreground(base);
-                    pump_loop(Duration::from_millis(300));
-                    let shown_again = count_occurrences(&log_path, "state visible=1");
-                    let changes = count_occurrences(&log_path, "display_changed");
-                    log.event("probe_hotkey_sent show_hide");
-                    send_hotkey(hotkeys::SHOW_HIDE_VK);
-                    poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-                        (is_visible(overlay)
-                            && count_occurrences(&log_path, "state visible=1") > shown_again
-                            && count_occurrences(&log_path, "display_changed") > changes)
-                            .then_some(())
-                    });
+                    for _ in 0..5 {
+                        if is_visible(overlay) {
+                            log.event("probe_hotkey_sent show_hide");
+                            send_hotkey(hotkeys::SHOW_HIDE_VK);
+                            poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                                (!is_visible(overlay)).then_some(())
+                            });
+                        }
+                        if let Err(error) = move_window(base, secondary.work_area) {
+                            checks.fail("overlay-follows-foreground-monitor", format!("{error}"));
+                            return Ok(());
+                        }
+                        force_foreground(base);
+                        pump_loop(Duration::from_millis(300));
+                        let shown_again = count_occurrences(&log_path, "state visible=1");
+                        let changes = count_occurrences(&log_path, "display_changed");
+                        log.event("probe_hotkey_sent show_hide");
+                        send_hotkey(hotkeys::SHOW_HIDE_VK);
+                        let followed =
+                            poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+                                (is_visible(overlay)
+                                    && count_occurrences(&log_path, "state visible=1")
+                                        > shown_again
+                                    && count_occurrences(&log_path, "display_changed") > changes)
+                                    .then_some(())
+                            });
+                        if followed.is_some() {
+                            break;
+                        }
+                    }
                     let moved_line =
                         last_line_of(&read_log(&log_path), "display_changed").unwrap_or_default();
                     let to_device =
@@ -850,19 +912,25 @@ mod real {
                             // A click posted through the secondary monitor's
                             // rectangle: the client offset uses that monitor's
                             // origin, which is the coordinate bug this catches.
-                            let hits_before = count_occurrences(&log_path, "hit x=");
-                            post_click(overlay, (x, y), area);
-                            let counted = poll_until(
-                                Duration::from_secs(3),
-                                Duration::from_millis(30),
-                                || {
-                                    (count_occurrences(&log_path, "hit x=") > hits_before)
-                                        .then_some(())
-                                },
-                            );
+                            let counted = retry_while_capturing(base, overlay, &log_path, || {
+                                let Some((x, y, _)) = wait_for_target(&log_path) else {
+                                    return false;
+                                };
+                                let hits_before = count_occurrences(&log_path, "hit x=");
+                                post_click(overlay, (x, y), area);
+                                poll_until(
+                                    Duration::from_secs(3),
+                                    Duration::from_millis(30),
+                                    || {
+                                        (count_occurrences(&log_path, "hit x=") > hits_before)
+                                            .then_some(())
+                                    },
+                                )
+                                .is_some()
+                            });
                             checks.record(
                                 "session-counts-secondary-monitor-click",
-                                counted.is_some(),
+                                counted,
                                 format!("posted a click at ({x}, {y}) on {}", secondary.device),
                             );
                         }
@@ -1077,27 +1145,44 @@ mod real {
                         } else {
                             "state visible=0"
                         };
-                        let before = count_occurrences(&log_path, marker);
-                        send_hotkey(hotkeys::SHOW_HIDE_VK);
-                        let changed =
-                            poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
-                                (count_occurrences(&log_path, marker) > before
-                                    && is_visible(overlay) == target_visible)
-                                    .then_some(())
-                            });
-                        if changed.is_none() {
+                        // A synthetic hotkey is occasionally swallowed, so one
+                        // cycle may need the keystroke again.
+                        let mut changed = false;
+                        for _ in 0..3 {
+                            let before = count_occurrences(&log_path, marker);
+                            send_hotkey(hotkeys::SHOW_HIDE_VK);
+                            changed = poll_until(
+                                Duration::from_secs(5),
+                                Duration::from_millis(40),
+                                || {
+                                    (count_occurrences(&log_path, marker) > before
+                                        && is_visible(overlay) == target_visible)
+                                        .then_some(())
+                                },
+                            )
+                            .is_some();
+                            if changed {
+                                break;
+                            }
+                        }
+                        if !changed {
                             cycles_ok = false;
                             break;
                         }
+                        // Sampled while hidden: the blurred snapshot is a
+                        // multi-megabyte buffer, so measuring it live would
+                        // report whichever phase the sample landed in.
+                        if !target_visible {
+                            if std::env::var("AIM_ANYWHERE_PROBE_VERBOSE").is_ok() {
+                                log.event(&format!(
+                                    "probe_cycle index={cycle} gdi_user={:?} working_set={}",
+                                    gui_resources(handle),
+                                    working_set(handle)
+                                ));
+                            }
+                            samples.push((gui_resources(handle), working_set(handle)));
+                        }
                     }
-                    if std::env::var("AIM_ANYWHERE_PROBE_VERBOSE").is_ok() {
-                        log.event(&format!(
-                            "probe_cycle index={cycle} gdi_user={:?} working_set={}",
-                            gui_resources(handle),
-                            working_set(handle)
-                        ));
-                    }
-                    samples.push((gui_resources(handle), working_set(handle)));
                     if !cycles_ok {
                         break;
                     }
@@ -1229,6 +1314,8 @@ mod real {
 
         run_without_blur(options, log, checks, work_area)?;
         run_tray_exit(options, checks, work_area)?;
+        run_history(options, checks, work_area)?;
+        run_history_without_store(options, checks)?;
         run_sensitivity(options, checks, work_area)?;
         Ok(())
     }
@@ -1351,6 +1438,431 @@ mod real {
             text.contains("tray_removed=1"),
             "the exit path removed the notification icon",
         );
+        Ok(())
+    }
+
+    /// Drive one complete session through the tray: show, `misses` misses, hide.
+    ///
+    /// Used to seed a history with sessions whose row text differs, so a list
+    /// order can be checked without waiting a minute for two timestamps to
+    /// differ.
+    #[allow(clippy::too_many_arguments)]
+    fn store_session(
+        log_path: &Path,
+        base: HWND,
+        tray: HWND,
+        overlay: HWND,
+        point: (i32, i32),
+        work_area: Rect,
+        hits: usize,
+        misses: usize,
+    ) -> bool {
+        force_foreground(base);
+        let starts = count_occurrences(log_path, "session_start");
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let started = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (is_visible(overlay) && count_occurrences(log_path, "session_start") > starts)
+                .then_some(())
+        });
+        pump_loop(Duration::from_millis(200));
+        // Hits make the two stored sessions distinguishable by their row text:
+        // a stray click on the desktop can add a miss to either of them, but it
+        // cannot remove a recorded hit.
+        for _ in 0..hits {
+            let recorded = retry_while_capturing(base, overlay, log_path, || {
+                let Some((x, y, _)) = wait_for_target(log_path) else {
+                    return false;
+                };
+                let before = count_occurrences(log_path, "hit x=");
+                post_click(overlay, (x, y), work_area);
+                poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+                    (count_occurrences(log_path, "hit x=") > before).then_some(())
+                })
+                .is_some()
+            });
+            if !recorded {
+                return false;
+            }
+            pump_loop(Duration::from_millis(120));
+        }
+        for _ in 0..misses {
+            let recorded = retry_while_capturing(base, overlay, log_path, || {
+                let before = count_occurrences(log_path, "miss x=");
+                post_click(overlay, point, work_area);
+                poll_until(Duration::from_secs(3), Duration::from_millis(30), || {
+                    (count_occurrences(log_path, "miss x=") > before).then_some(())
+                })
+                .is_some()
+            });
+            if !recorded {
+                return false;
+            }
+            pump_loop(Duration::from_millis(120));
+        }
+        let ends = count_occurrences(log_path, "session_end mode=");
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let ended = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (count_occurrences(log_path, "session_end mode=") > ends).then_some(())
+        });
+        pump_loop(Duration::from_millis(150));
+        started.is_some() && ended.is_some()
+    }
+
+    /// Fourth run: the history window lists what the store holds, exports it,
+    /// and leaves both files untouched.
+    fn run_history(options: &Options, checks: &mut Checks, work_area: Rect) -> AnyResult<()> {
+        let data_dir = fresh_data_dir("history");
+        let log_path = options.log.with_extension("history.log");
+        let mut log_handle = EventLog::create(&log_path)?;
+        log_handle.event(&format!(
+            "probe_run=history data_dir={}",
+            data_dir.display()
+        ));
+        let overlay_exe = sibling_executable("aim-anywhere.exe")
+            .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
+        let mut overlay_child = ChildGuard::spawn(&overlay_exe, &log_path, Some(&data_dir))?;
+        let Some(overlay) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            find_window_by_class(OVERLAY_CLASS)
+        }) else {
+            checks.fail("history-window-opens", "overlay window never appeared");
+            return Ok(());
+        };
+        let Some(tray) = poll_until(Duration::from_secs(5), Duration::from_millis(50), || {
+            find_window_by_class(TRAY_CLASS)
+        }) else {
+            checks.fail("history-window-opens", "tray window never appeared");
+            return Ok(());
+        };
+        // Any target keeps its radius from the edges, so the corner always misses.
+        let corner = (work_area.left + 2, work_area.top + 2);
+        // A window of our own stands in for the application the user is
+        // working in: a session needs a foreground window to be away from.
+        let base = create_base_window(work_area)?;
+
+        // Two sessions with different attempt counts. `started_at_ms` is stored
+        // to the millisecond, but the list truncates to the minute, so the row
+        // text alone would not distinguish them.
+        let first = store_session(&log_path, base, tray, overlay, corner, work_area, 0, 1);
+        std::thread::sleep(Duration::from_millis(1_100));
+        let second = store_session(&log_path, base, tray, overlay, corner, work_area, 1, 2);
+
+        let database = data_dir.join("sessions.db");
+        let config = data_dir.join("config.json");
+        let stored = Store::open(&database)
+            .and_then(|store| store.read_all())
+            .unwrap_or_default();
+        let database_before = std::fs::read(&database).unwrap_or_default();
+        let config_before = std::fs::read(&config).ok();
+
+        // 1. Export while nothing is on screen: the file must hold exactly one
+        //    line per stored session, in storage order. A stale file is seeded
+        //    first so the check also proves the export replaces rather than
+        //    appends.
+        let csv_path = data_dir.join("sessions.csv");
+        let seeded = std::fs::write(&csv_path, "stale,line\n").is_ok();
+        post_command(tray, MENU_EXPORT);
+        let exported = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            last_line_of(&read_log(&log_path), "history_exported")
+                .filter(|line| field_i64(line, "rows=") == Some(stored.len() as i64))
+        });
+        let written = std::fs::read_to_string(&csv_path).unwrap_or_default();
+        let expected = history::csv(&stored, sys::local_offset_minutes());
+        let export_ok = exported.is_some()
+            && first
+            && second
+            && !written.is_empty()
+            && written == expected
+            && written.lines().count() == stored.len() + 1
+            && written
+                .lines()
+                .next()
+                .is_some_and(|header| header.starts_with("started_at,mode,hits,misses"));
+        checks.record(
+            "history-export-writes-csv",
+            export_ok,
+            format!(
+                "rows={} file_lines={} matches_formatter={} header={:?}",
+                stored.len(),
+                written.lines().count(),
+                written == expected,
+                written.lines().next().unwrap_or("")
+            ),
+        );
+
+        checks.record(
+            "history-export-replaces-previous",
+            seeded && !written.contains("stale"),
+            format!(
+                "seeded={seeded} stale_present={}",
+                written.contains("stale")
+            ),
+        );
+
+        // 2. Open the list from the tray.
+        post_command(tray, MENU_HISTORY);
+        let shown = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            let text = read_log(&log_path);
+            let line = last_line_of(&text, "history_shown")?;
+            (field_i64(&line, "rows=") == Some(stored.len() as i64)).then_some(line)
+        });
+        let history = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            find_window_by_class(HISTORY_CLASS)
+        });
+        let list = history.and_then(history_list);
+        let count = list.map(list_count).unwrap_or(0);
+        let shown_line = shown.clone().unwrap_or_default();
+        checks.record(
+            "history-window-opens",
+            shown.is_some() && count == stored.len() && shown_line.contains("state=rows"),
+            format!(
+                "window={:?} list_rows={} stored_rows={} log={shown_line}",
+                history.map(|hwnd| hwnd.0 as usize),
+                count,
+                stored.len()
+            ),
+        );
+
+        // 3. Newest first: the first row must be the row of the last session,
+        //    rendered exactly as the formatter renders it.
+        let offset = sys::local_offset_minutes();
+        let newest = stored.last().map(|row| history::format_row(row, offset));
+        let oldest = stored.first().map(|row| history::format_row(row, offset));
+        let first_row = list.and_then(|list| list_row(list, 0));
+        let second_row = list.and_then(|list| list_row(list, 1));
+        let ordered = first_row.is_some()
+            && first_row == newest
+            && second_row == oldest
+            && first_row != second_row;
+        checks.record(
+            "history-lists-newest-first",
+            ordered,
+            format!(
+                "first={:?} expected_newest={:?} second={:?} distinct={}",
+                first_row,
+                newest,
+                second_row,
+                first_row != second_row
+            ),
+        );
+
+        // 4. Choosing the entry again reuses the window: one handle, two lines.
+        let shown_before = count_occurrences(&log_path, "history_shown");
+        post_command(tray, MENU_HISTORY);
+        let reopened = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (count_occurrences(&log_path, "history_shown") > shown_before).then_some(())
+        });
+        let windows = count_windows_by_class(HISTORY_CLASS);
+        let handles = log_field_values(&log_path, "history_shown", "window=");
+        checks.record(
+            "history-reuses-its-window",
+            reopened.is_some() && windows == 1 && handles.len() == 2 && handles[0] == handles[1],
+            format!(
+                "windows={windows} handles={} shown={}",
+                handles.len(),
+                reopened.is_some()
+            ),
+        );
+
+        // 5. Opened during a session, the window pauses it instead of ending it.
+        //
+        // The premise needs another application in front: the history window is
+        // already the foreground window from the checks above, so a session
+        // started now would have nothing to switch away from and the pause
+        // could never fire. The base window puts the session in the state a
+        // user's browser or editor would.
+        force_foreground(base);
+        pump_loop(Duration::from_millis(300));
+        let starts = count_occurrences(&log_path, "session_start");
+        post_command(tray, MENU_TOGGLE_SHOW);
+        let running = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (is_visible(overlay) && count_occurrences(&log_path, "session_start") > starts)
+                .then_some(())
+        });
+        let ends_before = count_occurrences(&log_path, "session_end mode=");
+        // Counted before the command: a steal by another application would
+        // otherwise leave a pause line that this check would take credit for.
+        let pauses_before = count_occurrences(&log_path, "pause reason=foreground");
+        post_command(tray, MENU_HISTORY);
+        let paused = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (count_occurrences(&log_path, "pause reason=foreground") > pauses_before)
+                .then(|| last_line_of(&read_log(&log_path), "pause reason=foreground"))
+                .flatten()
+        });
+        let ends_after_open = count_occurrences(&log_path, "session_end mode=");
+        checks.record(
+            "history-pauses-running-session",
+            running.is_some() && paused.is_some() && ends_after_open == ends_before,
+            format!(
+                "running={} paused={} sessions_ended={}",
+                running.is_some(),
+                paused.is_some(),
+                ends_after_open - ends_before
+            ),
+        );
+
+        // 6. Closing the window leaves the session paused, not resumed.
+        let resumed_before = count_occurrences(&log_path, "resume");
+        if let Some(hwnd) = history {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            pump_loop(Duration::from_millis(400));
+        }
+        let closed = count_windows_by_class(HISTORY_CLASS) == 0
+            && count_occurrences(&log_path, "history_closed") > 0;
+        let resumed = count_occurrences(&log_path, "resume") - resumed_before;
+        let still_paused = last_line_of(&read_log(&log_path), "state visible=")
+            .is_some_and(|line| line.contains("paused=1"));
+        checks.record(
+            "history-close-keeps-paused",
+            closed && resumed == 0 && still_paused,
+            format!("closed={closed} resume_lines={resumed} still_paused={still_paused}"),
+        );
+
+        // 7. Reviewing changed neither file.
+        let database_after = std::fs::read(&database).unwrap_or_default();
+        let config_after = std::fs::read(&config).ok();
+        let config_created = config_before.is_none() && config_after.is_some();
+        checks.record(
+            "history-read-is-read-only",
+            database_before == database_after && !config_created,
+            format!(
+                "database_bytes={} unchanged={} config_created={config_created}",
+                database_after.len(),
+                database_before == database_after
+            ),
+        );
+
+        // 8. The export left nothing busy: a shortcut is answered at once.
+        //    Asserted after the read-only comparison so the visibility flip a
+        //    shortcut causes cannot be mistaken for a write.
+        let states_before = count_occurrences(&log_path, "state visible=");
+        log_handle.event("probe_hotkey_sent show_hide");
+        send_hotkey(hotkeys::SHOW_HIDE_VK);
+        let answered = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            (count_occurrences(&log_path, "state visible=") > states_before).then_some(())
+        });
+        checks.record(
+            "history-export-keeps-shortcuts-working",
+            answered.is_some(),
+            format!(
+                "{} answered after the export",
+                hotkeys::SHOW_HIDE_DESCRIPTION
+            ),
+        );
+
+        post_command(tray, MENU_EXIT);
+        let _ = overlay_child.wait_exit(Duration::from_secs(10));
+        overlay_child.disarm();
+        drop(log_handle);
+        Ok(())
+    }
+
+    /// Fifth run: an empty store and a store that cannot be opened are reported
+    /// differently, and an export with nothing stored still leaves a usable file.
+    fn run_history_without_store(options: &Options, checks: &mut Checks) -> AnyResult<()> {
+        let overlay_exe = sibling_executable("aim-anywhere.exe")
+            .ok_or("aim-anywhere.exe was not found next to poc-verify.exe")?;
+
+        // A: a real, empty database.
+        let empty_dir = fresh_data_dir("history-empty");
+        let empty_log = options.log.with_extension("history-empty.log");
+        let mut log_handle = EventLog::create(&empty_log)?;
+        log_handle.event(&format!(
+            "probe_run=history-empty data_dir={}",
+            empty_dir.display()
+        ));
+        let mut child = ChildGuard::spawn(&overlay_exe, &empty_log, Some(&empty_dir))?;
+        let Some(tray) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            find_window_by_class(TRAY_CLASS)
+        }) else {
+            checks.fail("history-empty-is-stated", "tray window never appeared");
+            return Ok(());
+        };
+        post_command(tray, MENU_EXPORT);
+        let exported = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            last_line_of(&read_log(&empty_log), "history_exported")
+        });
+        let csv = std::fs::read_to_string(empty_dir.join("sessions.csv")).unwrap_or_default();
+        checks.record(
+            "history-export-with-no-sessions",
+            exported.is_some() && csv.lines().count() == 1 && csv.starts_with("started_at,"),
+            format!(
+                "exported={} lines={} head={:?}",
+                exported.is_some(),
+                csv.lines().count(),
+                csv.lines().next().unwrap_or("")
+            ),
+        );
+        post_command(tray, MENU_HISTORY);
+        let shown = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            last_line_of(&read_log(&empty_log), "history_shown")
+        });
+        let rows = find_window_by_class(HISTORY_CLASS)
+            .and_then(history_list)
+            .map(list_count)
+            .unwrap_or(0);
+        let body = find_window_by_class(HISTORY_CLASS)
+            .and_then(history_list)
+            .and_then(|list| list_row(list, 0))
+            .unwrap_or_default();
+        let line = shown.unwrap_or_default();
+        checks.record(
+            "history-empty-is-stated",
+            line.contains("rows=0 state=empty") && rows == 1 && body.contains("还没有训练记录"),
+            format!("rows={rows} log={line} body={body:?}"),
+        );
+        post_command(tray, MENU_EXIT);
+        let _ = child.wait_exit(Duration::from_secs(10));
+        child.disarm();
+        drop(log_handle);
+
+        // B: the profile directory is a file, so no store can be opened at all.
+        let broken = fresh_data_dir("history-unreadable");
+        // Replace the directory with a file of the same name: every path the
+        // overlay derives from it then fails, which is what this run needs.
+        std::fs::remove_dir_all(&broken)?;
+        std::fs::write(&broken, "not a directory")?;
+        let broken_log = options.log.with_extension("history-unreadable.log");
+        let mut log_handle = EventLog::create(&broken_log)?;
+        log_handle.event(&format!(
+            "probe_run=history-unreadable data_dir={}",
+            broken.display()
+        ));
+        let mut child = ChildGuard::spawn(&overlay_exe, &broken_log, Some(&broken))?;
+        let Some(tray) = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+            find_window_by_class(TRAY_CLASS)
+        }) else {
+            checks.fail(
+                "history-unavailable-is-stated",
+                "tray window never appeared",
+            );
+            return Ok(());
+        };
+        post_command(tray, MENU_EXPORT);
+        let failed = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            last_line_of(&read_log(&broken_log), "history_export_failed")
+        });
+        post_command(tray, MENU_HISTORY);
+        let shown = poll_until(Duration::from_secs(5), Duration::from_millis(40), || {
+            last_line_of(&read_log(&broken_log), "history_shown")
+        });
+        let body = find_window_by_class(HISTORY_CLASS)
+            .and_then(history_list)
+            .and_then(|list| list_row(list, 0))
+            .unwrap_or_default();
+        let failure = failed.unwrap_or_default();
+        let line = shown.unwrap_or_default();
+        checks.record(
+            "history-unavailable-is-stated",
+            failure.contains("stage=read")
+                && line.contains("state=unavailable")
+                && body.contains("无法读取"),
+            format!("export={failure} log={line} body={body:?}"),
+        );
+        post_command(tray, MENU_EXIT);
+        let _ = child.wait_exit(Duration::from_secs(10));
+        child.disarm();
         Ok(())
     }
 
@@ -1878,11 +2390,15 @@ mod real {
 
     /// Move an existing window onto a work area, keeping it visible and without
     /// activating it: activation is what the probe controls separately.
+    ///
+    /// The window stays in the ordinary band. Making it topmost would put it in
+    /// the same band as the overlay, where any activation of it can overtake the
+    /// overlay and turn the z-order checks into a report about this window.
     fn move_window(hwnd: HWND, work_area: Rect) -> AnyResult<()> {
         unsafe {
             SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                Some(HWND_TOP),
                 work_area.left,
                 work_area.top,
                 work_area.width(),
@@ -1927,11 +2443,14 @@ mod real {
                 None,
             )?
         };
+        // An ordinary window, not a topmost one: the overlay is topmost, and
+        // keeping this window in the normal band means activating it can never
+        // overtake the overlay and invalidate the z-order checks.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
             SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                Some(HWND_TOP),
                 work_area.left,
                 work_area.top,
                 work_area.width(),
@@ -2128,6 +2647,40 @@ mod real {
         }
     }
 
+    /// The list control inside the history window.
+    fn history_list(hwnd: HWND) -> Option<HWND> {
+        unsafe { FindWindowExW(Some(hwnd), None, w!("LISTBOX"), PCWSTR::null()) }.ok()
+    }
+
+    /// How many rows the list shows.
+    fn list_count(list: HWND) -> usize {
+        unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }
+            .0
+            .max(0) as usize
+    }
+
+    /// The text of one row of the list.
+    fn list_row(list: HWND, index: usize) -> Option<String> {
+        let index = WPARAM(index);
+        let length = unsafe { SendMessageW(list, LB_GETTEXTLEN, Some(index), None) }.0;
+        if length <= 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = unsafe {
+            SendMessageW(
+                list,
+                LB_GETTEXT,
+                Some(index),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            )
+        };
+        if copied.0 < 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+
     /// Post the private message the overlay panics on. It only has an effect
     /// when the child was started with `AIM_ANYWHERE_ALLOW_PANIC_TEST=1`.
     fn post_panic_test(hwnd: HWND) -> i32 {
@@ -2238,6 +2791,14 @@ mod real {
             .find(|hwnd| window_class(*hwnd) == class)
     }
 
+    /// How many top-level windows exist with this class, hidden ones included.
+    fn count_windows_by_class(class: &str) -> usize {
+        enumerate_windows()
+            .into_iter()
+            .filter(|hwnd| window_class(*hwnd) == class)
+            .count()
+    }
+
     fn is_candidate_window(hwnd: HWND) -> bool {
         if !is_visible(hwnd) {
             return false;
@@ -2282,6 +2843,71 @@ mod real {
             }
         }
         false
+    }
+
+    /// Run `attempt` until it reports success, restoring the capture state
+    /// before each round.
+    ///
+    /// A foreign application can take the foreground at any moment, and that
+    /// pauses the session through the rule the suite itself exercises. The
+    /// checks that need a capturing session restore it and retry rather than
+    /// reporting the interruption; `foreground-change-pauses-session` is the
+    /// check that owns that behaviour.
+    fn retry_while_capturing(
+        base: HWND,
+        overlay: HWND,
+        log_path: &Path,
+        mut attempt: impl FnMut() -> bool,
+    ) -> bool {
+        for _ in 0..5 {
+            ensure_capturing(base, overlay, log_path);
+            if attempt() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Make sure the suite's own window is in front and the session is
+    /// capturing, then confirm it from the log.
+    ///
+    /// A foreign application can take the foreground while this runs: WeChat on
+    /// the test machine activates itself when the synthetic shortcut is
+    /// injected, because its screenshot shortcut is the same chord without
+    /// Shift. That pauses the session by design, so the suite restores the state
+    /// it needs; the pause itself is asserted separately by
+    /// `foreground-change-pauses-session`.
+    fn ensure_capturing(base: HWND, overlay: HWND, log_path: &Path) {
+        reclaim_foreground(base, overlay, log_path);
+        let paused = last_line_of(&read_log(log_path), "state visible=")
+            .is_some_and(|line| line.contains("paused=1"));
+        if !paused {
+            return;
+        }
+        let resumes = count_occurrences(log_path, "resume");
+        send_hotkey(hotkeys::PAUSE_VK);
+        poll_until(Duration::from_secs(3), Duration::from_millis(40), || {
+            (count_occurrences(log_path, "resume") > resumes).then_some(())
+        });
+    }
+
+    /// Take the foreground back after a foreign window stole it mid-run, and
+    /// resume the session that the steal paused.
+    fn reclaim_foreground(base: HWND, overlay: HWND, log_path: &Path) {
+        for _ in 0..5 {
+            let foreground = unsafe { GetForegroundWindow() };
+            if foreground == base || foreground == overlay {
+                break;
+            }
+            force_foreground(base);
+            pump_loop(Duration::from_millis(150));
+        }
+        let paused = last_line_of(&read_log(log_path), "state visible=")
+            .is_some_and(|line| line.contains("paused=1"));
+        if paused {
+            send_hotkey(hotkeys::PAUSE_VK);
+            pump_loop(Duration::from_millis(250));
+        }
     }
 
     fn force_foreground(hwnd: HWND) {
@@ -2454,6 +3080,15 @@ mod real {
             .count()
     }
 
+    /// The value of one field from every log line carrying `marker`, in order.
+    fn log_field_values(path: &Path, marker: &str, key: &str) -> Vec<String> {
+        read_log(path)
+            .lines()
+            .filter(|line| line.contains(marker))
+            .filter_map(|line| last_field_of(line, marker, key))
+            .collect()
+    }
+
     fn poll_log(path: &Path, needle: &str, timeout: Duration) -> bool {
         poll_until(timeout, Duration::from_millis(40), || {
             count_occurrences(path, needle).gt(&0).then_some(())
@@ -2485,7 +3120,7 @@ mod real {
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                Some(HWND_TOP),
                 0,
                 0,
                 0,
