@@ -3,8 +3,8 @@
 ## 1. Minimal Windows PoC foundation
 
 - [x] 1.1 Establish a minimal Rust/Cargo Windows x64 application skeleton and document the supported local build command; verify it builds on the Windows 11 x64 acceptance machine.
-- [ ] 1.2 Add a Windows CI build/check job for the PoC skeleton; verify the job completes successfully and reports build evidence separately from desktop interaction acceptance.
-  - Workflow added at `.github/workflows/ci.yml` (linux logic job, windows x64 build job, note that CI is not desktop acceptance). Remaining: one green run, which needs a push.
+- [x] 1.2 Add a Windows CI build/check job for the PoC skeleton; verify the job completes successfully and reports build evidence separately from desktop interaction acceptance.
+  - `.github/workflows/ci.yml` has a Linux logic job (fmt, clippy, unit tests) and a `windows-latest` x64 MSVC job (release build, tests, uploaded `aim-anywhere-windows-x64` artifact), with a header comment stating CI is not desktop acceptance. Green run `47254232666` on push of `1820532`: `logic` 5s, `windows x64 build` 59s, both jobs complete, artifact uploaded.
 
 ## 2. Overlay visibility and focus behavior
 
