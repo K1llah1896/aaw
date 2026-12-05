@@ -35,7 +35,7 @@ The system SHALL keep running after the overlay is hidden, and SHALL present no 
 
 ### Requirement: Tray icon exposes the training controls
 
-The system SHALL present a tray icon whose menu offers showing or hiding the overlay, pausing or resuming training, toggling the backdrop blur, opening the data folder, and exiting; the menu SHALL reflect the current state.
+The system SHALL present a tray icon whose menu offers showing or hiding the overlay, pausing or resuming training, toggling the backdrop blur, reviewing the stored training results, exporting those results, opening the data folder, and exiting; the menu SHALL reflect the current state.
 
 #### Scenario: Toggle overlay from the tray
 - **WHEN** the user chooses the show or hide entry
@@ -56,6 +56,14 @@ The system SHALL present a tray icon whose menu offers showing or hiding the ove
 #### Scenario: Open the data folder
 - **WHEN** the user chooses the open-data-folder entry
 - **THEN** the system file manager opens the directory holding the configuration and session database
+
+#### Scenario: Review the stored results from the tray
+- **WHEN** the user chooses the history entry
+- **THEN** the history window opens, or comes to the front when it is already open
+
+#### Scenario: Export the stored results from the tray
+- **WHEN** the user chooses the export entry
+- **THEN** every stored session is written to a CSV file in the profile directory and the file is revealed
 
 ### Requirement: Backdrop preference can be changed while the application runs
 
